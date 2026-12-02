@@ -15,6 +15,7 @@ use crate::{
     },
     enums::{ExportData, PacketTypeEnum, PacketsInfoTypesEnum, TabsEnum},
     mode::Mode,
+    scan_core::services::PortService,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +33,19 @@ pub enum Action {
     // -- custom actions
     Up,
     Down,
+    /// Move the selection a page up/down, or to the first/last item.
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    /// Filter the current list (Discovery: hosts; Packets: search).
+    Filter,
+    /// Cycle the sort order of the current list (Discovery).
+    Sort,
+    /// Open the selected item (Discovery: host details).
+    Select,
+    /// Close a detail view.
+    Back,
     Left,
     Right,
     Tab,
@@ -66,6 +80,8 @@ pub enum Action {
     PortScanDone(String),
     /// A port scan of this host began (its earlier results are void).
     PortScanStarted(String),
+    /// Service detection results for the host with this IP.
+    PortServices(String, Vec<PortService>),
     Clear,
     Export,
     ExportData(ExportData),
@@ -113,6 +129,14 @@ impl<'de> Deserialize<'de> for Action {
                     "Clear" => Ok(Action::Clear),
                     "Up" => Ok(Action::Up),
                     "Down" => Ok(Action::Down),
+                    "PageUp" => Ok(Action::PageUp),
+                    "PageDown" => Ok(Action::PageDown),
+                    "Top" => Ok(Action::Top),
+                    "Bottom" => Ok(Action::Bottom),
+                    "Filter" => Ok(Action::Filter),
+                    "Sort" => Ok(Action::Sort),
+                    "Select" => Ok(Action::Select),
+                    "Back" => Ok(Action::Back),
                     "Left" => Ok(Action::Left),
                     "Right" => Ok(Action::Right),
                     "Tab" => Ok(Action::Tab),

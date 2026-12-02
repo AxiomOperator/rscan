@@ -348,6 +348,16 @@ impl Component for Sniffer {
             if let Action::Up = action {
                 self.scroll_up();
             }
+
+            // -- offsets are in lines; rendering clamps them to the content
+            let page = super::discovery::PAGE_ROWS * crate::widgets::scroll_traffic::ITEM_HEIGHT;
+            match action {
+                Action::PageUp => self.traffic_scroll = self.traffic_scroll.saturating_sub(page),
+                Action::PageDown => self.traffic_scroll = self.traffic_scroll.saturating_add(page),
+                Action::Top => self.traffic_scroll = 0,
+                Action::Bottom => self.traffic_scroll = usize::MAX,
+                _ => {}
+            }
         }
 
         if let Action::ActiveInterface(ref interface) = action {

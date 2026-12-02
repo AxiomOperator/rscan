@@ -3,7 +3,7 @@ use crate::utils::{bytes_convert, count_traffic_total};
 use ratatui::{prelude::*, widgets::*};
 
 /// Number of lines each host occupies: title, gauges, spacer.
-const ITEM_HEIGHT: usize = 3;
+pub(crate) const ITEM_HEIGHT: usize = 3;
 
 /// Scrollable per-host traffic list. Only the visible lines are rendered;
 /// the state is the vertical scroll offset in lines (clamped on render).

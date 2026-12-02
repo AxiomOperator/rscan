@@ -19,6 +19,14 @@
       "<b>": "CaptureFilter", // Packets tab: edit the capture filter (tcpdump-like, userspace)
       "<up>": "Up",
       "<down>": "Down",
+      "<pageup>": "PageUp",
+      "<pagedown>": "PageDown",
+      "<home>": "Top",
+      "<end>": "Bottom",
+      "</>": "Filter", // Discovery: filter hosts; Packets: search
+      "<o>": "Sort", // Discovery: cycle sort (ip, hostname, vendor, open ports)
+      "<enter>": "Select", // Discovery: host details (ports, services)
+      "<esc>": "Back", // close host details
       "<left>": "Left",
       "<right>": "Right",
       // Vim-style movement

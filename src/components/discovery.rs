@@ -23,6 +23,7 @@ use crate::{
             DiscoveryEvent, DiscoveryMethod, DiscoveryOptions, RAW_ICMPV6_ROOT_REQUIRED,
             is_root_required_abort, scan_hosts_with_events,
         },
+        services::PortService,
     },
     tui::Frame,
     utils::{MAX_CIDR_HOSTS, cidr_size_hint},
@@ -32,6 +33,9 @@ use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
 static INPUT_SIZE: usize = 30;
+/// Columns from the table's left edge to the filter text in its bottom
+/// border: corner, then the title's "|/ ".
+const FILTER_TEXT_OFFSET: u16 = 4;
 static DEFAULT_IP: &str = "192.168.1.0/24";
 const SPINNER_SYMBOLS: [&str; 6] = ["⠷", "⠯", "⠟", "⠻", "⠽", "⠾"];
 /// Status label in the table title while the scan settles (late ARP/NDP
@@ -180,6 +184,66 @@ pub(super) fn previous_index(selected: Option<usize>, len: usize) -> usize {
     }
 }
 
+/// Rows a page-up/page-down moves in the lists.
+pub(super) const PAGE_ROWS: usize = 10;
+
+/// Selection after a jump action (`PageUp`, `PageDown`, `Top`, `Bottom`) in
+/// a list of `len` items; `None` for other actions or an empty list. Unlike
+/// up/down, jumps don't wrap around. Shared by the discovery table, the
+/// ports list and the packet table.
+pub(super) fn jump_index(selected: Option<usize>, len: usize, action: &Action) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let current = selected.unwrap_or(0).min(last);
+    Some(match action {
+        Action::PageUp => current.saturating_sub(PAGE_ROWS),
+        Action::PageDown => current.saturating_add(PAGE_ROWS).min(last),
+        Action::Top => 0,
+        Action::Bottom => last,
+        _ => return None,
+    })
+}
+
+/// Sort order of the discovery table (`o` cycles it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SortKey {
+    #[default]
+    Ip,
+    Hostname,
+    Vendor,
+    /// Most open ports first.
+    Ports,
+}
+
+impl SortKey {
+    fn next(self) -> Self {
+        match self {
+            Self::Ip => Self::Hostname,
+            Self::Hostname => Self::Vendor,
+            Self::Vendor => Self::Ports,
+            Self::Ports => Self::Ip,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ip => "ip",
+            Self::Hostname => "hostname",
+            Self::Vendor => "vendor",
+            Self::Ports => "ports",
+        }
+    }
+}
+
+/// What the discovery tab's text input edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InputTarget {
+    /// The CIDR to scan (`i`).
+    #[default]
+    Cidr,
+    /// The host filter (`/`).
+    Filter,
+}
+
 /// Error message when a v4 range is too large to enumerate (`None` when
 /// the range is acceptable). v6 ranges beyond the cap use neighbor
 /// discovery instead and are always accepted.
@@ -228,6 +292,16 @@ pub struct Discovery {
     /// Open ports per host IP (kept across discovery scans; refreshed
     /// whenever the host is port-scanned again).
     host_ports: HashMap<String, HostPorts>,
+    /// Service detection results per host IP (from the ports tab's scans).
+    host_services: HashMap<String, Vec<PortService>>,
+    /// Host filter (`/`): case-insensitive substring of ip, mac, hostname,
+    /// vendor or the open ports. Empty: all hosts.
+    filter_input: Input,
+    /// Which input the keyboard edits in input mode.
+    input_target: InputTarget,
+    sort: SortKey,
+    /// Details panel of the selected host is open (Enter / Esc).
+    details_open: bool,
     /// Probe progress `(done, total)` of the running scan.
     progress: (u64, u64),
     /// Generation of the current scan; [`Action::Discovery`] updates
@@ -272,6 +346,11 @@ impl Discovery {
             action_tx: None,
             scanned_ips: Vec::new(),
             host_ports: HashMap::new(),
+            host_services: HashMap::new(),
+            filter_input: Input::default(),
+            input_target: InputTarget::default(),
+            sort: SortKey::default(),
+            details_open: false,
             progress: (0, 0),
             scan_id: 0,
             input: Input::default().with_value(String::from(DEFAULT_IP)),
@@ -434,8 +513,84 @@ impl Discovery {
     }
 
     fn set_scrollbar_height(&mut self) {
-        let ip_len = self.scanned_ips.len().saturating_sub(1);
+        let ip_len = self.visible_rows().len().saturating_sub(1);
         self.scrollbar_state = self.scrollbar_state.content_length(ip_len);
+    }
+
+    fn open_ports(&self, ip: &str) -> usize {
+        self.host_ports.get(ip).map_or(0, |h| h.ports.len())
+    }
+
+    /// True when the host matches the filter (see `filter_input`).
+    fn matches_filter(&self, host: &ScannedIp, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let ports = self
+            .host_ports
+            .get(&host.ip)
+            .map(|h| {
+                h.ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        [
+            host.ip.as_str(),
+            host.mac.as_str(),
+            host.hostname.as_str(),
+            host.vendor.as_str(),
+            ports.as_str(),
+        ]
+        .iter()
+        .any(|field| field.to_lowercase().contains(needle))
+    }
+
+    /// The hosts shown, in table order: filtered, then sorted by `sort`
+    /// (ties and empty values ordered by IP, empty values last).
+    fn visible_rows(&self) -> Vec<&ScannedIp> {
+        let needle = self.filter_input.value().trim().to_lowercase();
+        let mut rows: Vec<&ScannedIp> = self
+            .scanned_ips
+            .iter()
+            .filter(|h| self.matches_filter(h, &needle))
+            .collect();
+        // -- scanned_ips is kept in IP order; the sorts are stable
+        match self.sort {
+            SortKey::Ip => {}
+            SortKey::Hostname => {
+                rows.sort_by_key(|h| (h.hostname.is_empty(), h.hostname.to_lowercase()));
+            }
+            SortKey::Vendor => {
+                rows.sort_by_key(|h| (h.vendor.is_empty(), h.vendor.to_lowercase()));
+            }
+            SortKey::Ports => {
+                rows.sort_by_key(|h| std::cmp::Reverse(self.open_ports(&h.ip)));
+            }
+        }
+        rows
+    }
+
+    /// The host under the selection, if any.
+    fn selected_host(&self) -> Option<&ScannedIp> {
+        let index = self.table_state.selected()?;
+        self.visible_rows().get(index).copied()
+    }
+
+    /// Re-select after the shown rows changed (filter edited, sort
+    /// changed): the host with IP `keep` when still shown, else the top.
+    fn refresh_selection(&mut self, keep: Option<String>) {
+        let index = keep
+            .and_then(|ip| self.visible_rows().iter().position(|h| h.ip == ip))
+            .unwrap_or(0);
+        self.select_in_table(index);
+        self.set_scrollbar_height();
+    }
+
+    fn selected_ip(&self) -> Option<String> {
+        self.selected_host().map(|h| h.ip.clone())
     }
 
     fn select_in_table(&mut self, index: usize) {
@@ -444,11 +599,27 @@ impl Discovery {
     }
 
     fn make_table(&self) -> Table<'_> {
-        let header = Row::new(vec!["ip", "mac", "hostname", "ports", "vendor"])
-            .style(Style::default().fg(Color::Yellow))
-            .top_margin(1)
-            .bottom_margin(1);
-        let rows = self.scanned_ips.iter().map(|sip| {
+        // -- the sorted column is marked
+        let headers = [
+            (SortKey::Ip, "ip"),
+            (SortKey::Ip, "mac"),
+            (SortKey::Hostname, "hostname"),
+            (SortKey::Ports, "ports"),
+            (SortKey::Vendor, "vendor"),
+        ];
+        let header = Row::new(headers.iter().enumerate().map(|(i, (key, name))| {
+            if *key == self.sort && (i != 1) {
+                format!("{name} ▾")
+            } else {
+                (*name).to_string()
+            }
+        }))
+        .style(Style::default().fg(Color::Yellow))
+        .top_margin(1)
+        .bottom_margin(1);
+        let visible = self.visible_rows();
+        let shown = visible.len();
+        let rows = visible.into_iter().map(|sip| {
             Row::new(vec![
                 Cell::from(Span::styled(
                     format!("{:<2}", sip.ip),
@@ -471,7 +642,11 @@ impl Discovery {
             Span::styled("|", Style::default().fg(Color::Yellow)),
             "◉ ".green(),
             Span::styled(
-                format!("{}", self.scanned_ips.len()),
+                if shown == self.scanned_ips.len() {
+                    format!("{shown}")
+                } else {
+                    format!("{shown}/{}", self.scanned_ips.len())
+                },
                 Style::default().fg(Color::Red),
             ),
             Span::styled("|", Style::default().fg(Color::Yellow)),
@@ -515,13 +690,18 @@ impl Discovery {
                         .yellow()
                         .right_aligned(),
                 )
+                // -- first bottom-left title: its text starts right after
+                // -- the corner (FILTER_TEXT_OFFSET places the cursor)
+                .title_bottom(self.filter_title().left_aligned())
                 .title_bottom(
                     Line::from(vec![
                         yellow("|".into()),
                         key("e"),
-                        yellow("xport data|".into()),
+                        yellow("xport|".into()),
                         key("m"),
                         yellow(format!("ethod: {}|", self.method)),
+                        key("o"),
+                        yellow(format!(" sort: {}|", self.sort.name())),
                     ])
                     .left_aligned(),
                 )
@@ -532,6 +712,8 @@ impl Discovery {
                         String::from(char::from_u32(0x25b2).unwrap_or('>')).red(),
                         String::from(char::from_u32(0x25bc).unwrap_or('>')).red(),
                         Span::styled("select|", Style::default().fg(Color::Yellow)),
+                        key("⏎"),
+                        yellow(" details|".into()),
                     ])
                     .right_aligned(),
                 )
@@ -541,6 +723,100 @@ impl Discovery {
         )
         .highlight_symbol(String::from(char::from_u32(0x25b6).unwrap_or('>')).red())
         .column_spacing(1)
+    }
+
+    /// Bottom title with the host filter: `|/filter|` when unused, the
+    /// filter text (green while edited) otherwise.
+    fn filter_title(&self) -> Line<'_> {
+        let editing = self.mode == Mode::Input && self.input_target == InputTarget::Filter;
+        let value = self.filter_input.value();
+        let slash = Span::styled(
+            "/",
+            Style::default().add_modifier(Modifier::BOLD).fg(Color::Red),
+        );
+        if value.is_empty() && !editing {
+            return Line::from(vec!["|".yellow(), slash, "filter|".yellow()]);
+        }
+        let text = if editing { value.green() } else { value.cyan() };
+        Line::from(vec!["|".yellow(), slash, " ".into(), text, " |".yellow()])
+    }
+
+    /// Details panel of the selected host: addresses, vendor, and the open
+    /// ports with what runs on them.
+    fn make_details(&self, host: &ScannedIp) -> Paragraph<'_> {
+        let label =
+            |t: &'static str| Span::styled(format!("{t:<10}"), Style::default().fg(Color::Yellow));
+        let value = |t: &str| {
+            if t.is_empty() {
+                Span::styled("-", Style::default().fg(Color::DarkGray))
+            } else {
+                Span::raw(t.to_string())
+            }
+        };
+        let mut lines = vec![
+            Line::from(vec![label("ip"), host.ip.clone().blue()]),
+            Line::from(vec![label("mac"), value(&host.mac).green()]),
+            Line::from(vec![label("hostname"), value(&host.hostname)]),
+            Line::from(vec![label("vendor"), value(&host.vendor).yellow()]),
+            Line::from(""),
+        ];
+        let scan = self.host_ports.get(&host.ip);
+        let services = self.host_services.get(&host.ip);
+        let mut ports = scan.map(|h| h.ports.clone()).unwrap_or_default();
+        ports.sort_unstable();
+        let status = match scan {
+            None => "waiting for port scan".to_string(),
+            Some(h) if h.scanning => format!(
+                "scanning {}",
+                SPINNER_SYMBOLS[self.spinner_index % SPINNER_SYMBOLS.len()]
+            ),
+            Some(_) if ports.is_empty() => "no open ports (common ports scanned)".to_string(),
+            Some(_) => format!("{} open", ports.len()),
+        };
+        lines.push(Line::from(vec![label("ports"), status.cyan()]));
+        for port in ports {
+            let service = services.and_then(|s| s.iter().find(|s| s.port == port));
+            let mut spans = vec![
+                Span::raw("  "),
+                Span::styled(format!("{port:>5}/tcp  "), Style::default().fg(Color::Cyan)),
+            ];
+            let name = service
+                .and_then(|s| s.service.clone())
+                .or_else(|| crate::scan_core::services::service_name(port))
+                .unwrap_or_default();
+            spans.push(Span::styled(
+                format!("{name:<12}"),
+                Style::default().fg(Color::Green),
+            ));
+            if let Some(s) = service {
+                spans.push(Span::raw(s.summary()));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        let key = |k: &'static str| {
+            Span::styled(
+                k,
+                Style::default().add_modifier(Modifier::BOLD).fg(Color::Red),
+            )
+        };
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .title_top(Line::from(format!("|{}|", host.ip)).yellow().left_aligned())
+                .title_bottom(
+                    Line::from(vec![
+                        "|".yellow(),
+                        key("▲▼"),
+                        " host|".yellow(),
+                        key("Esc"),
+                        " close|".yellow(),
+                    ])
+                    .right_aligned(),
+                )
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .border_style(Style::default().fg(Color::Yellow)),
+        )
     }
 
     pub fn make_scrollbar<'a>() -> Scrollbar<'a> {
@@ -636,6 +912,24 @@ impl Component for Discovery {
         if self.active_tab == TabsEnum::Discovery {
             let action = match self.mode {
                 Mode::Normal => return Ok(None),
+                // -- host filter: applied as it is typed; Enter keeps it,
+                // -- Esc clears it
+                Mode::Input if self.input_target == InputTarget::Filter => {
+                    match key.code {
+                        KeyCode::Enter => {}
+                        KeyCode::Esc => self.filter_input.reset(),
+                        _ => {
+                            self.filter_input
+                                .handle_event(&ratatui::crossterm::event::Event::Key(key));
+                        }
+                    }
+                    let keep = self.selected_ip();
+                    self.refresh_selection(keep);
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Esc => Action::ModeChange(Mode::Normal),
+                        _ => return Ok(None),
+                    }
+                }
                 Mode::Input => match key.code {
                     KeyCode::Enter => {
                         self.set_cidr(self.input.value().to_string(), true);
@@ -694,17 +988,59 @@ impl Component for Discovery {
                 self.reset_scan();
                 self.active_interface = Some(intf);
             }
+            Action::PortServices(ip, services) => {
+                self.host_services.insert(ip, services);
+            }
             Action::Down if self.active_tab == TabsEnum::Discovery => {
                 self.select_in_table(next_index(
                     self.table_state.selected(),
-                    self.scanned_ips.len(),
+                    self.visible_rows().len(),
                 ));
             }
             Action::Up if self.active_tab == TabsEnum::Discovery => {
                 self.select_in_table(previous_index(
                     self.table_state.selected(),
-                    self.scanned_ips.len(),
+                    self.visible_rows().len(),
                 ));
+            }
+            Action::PageUp | Action::PageDown | Action::Top | Action::Bottom
+                if self.active_tab == TabsEnum::Discovery =>
+            {
+                if let Some(index) = jump_index(
+                    self.table_state.selected(),
+                    self.visible_rows().len(),
+                    &action,
+                ) {
+                    self.select_in_table(index);
+                }
+            }
+            Action::Sort if self.active_tab == TabsEnum::Discovery => {
+                let keep = self.selected_ip();
+                self.sort = self.sort.next();
+                self.refresh_selection(keep);
+            }
+            Action::Filter
+                if self.active_tab == TabsEnum::Discovery && self.mode == Mode::Normal =>
+            {
+                self.details_open = false;
+                self.input_target = InputTarget::Filter;
+                self.mode = Mode::Input;
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(Action::AppModeChange(Mode::Input));
+                }
+            }
+            Action::Select if self.active_tab == TabsEnum::Discovery => {
+                self.details_open = !self.details_open && self.selected_host().is_some();
+            }
+            Action::Back if self.active_tab == TabsEnum::Discovery => {
+                // -- Esc: close the details panel, else clear the filter
+                if self.details_open {
+                    self.details_open = false;
+                } else if !self.filter_input.value().is_empty() {
+                    let keep = self.selected_ip();
+                    self.filter_input.reset();
+                    self.refresh_selection(keep);
+                }
             }
             Action::ModeChange(mode) if self.active_tab == TabsEnum::Discovery => {
                 // -- when scanning don't switch to input mode
@@ -717,7 +1053,9 @@ impl Component for Discovery {
                 if mode == Mode::Input {
                     self.cidr_error = false;
                     self.scan_error = None;
+                    self.details_open = false;
                 }
+                self.input_target = InputTarget::Cidr;
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(Action::AppModeChange(mode));
                 }
@@ -804,7 +1142,18 @@ impl Component for Discovery {
             f.render_widget(block, input_rect);
 
             // -- cursor
-            if self.mode == Mode::Input {
+            if self.mode == Mode::Input && self.input_target == InputTarget::Filter {
+                // -- in the first bottom-left title: "|/ " then the text
+                let offset = u16::try_from(self.filter_input.visual_cursor()).unwrap_or(u16::MAX);
+                f.set_cursor_position(Position {
+                    x: table_rect
+                        .x
+                        .saturating_add(FILTER_TEXT_OFFSET)
+                        .saturating_add(offset)
+                        .min(table_rect.right().saturating_sub(2)),
+                    y: table_rect.bottom().saturating_sub(1),
+                });
+            } else if self.mode == Mode::Input {
                 let offset = self.input.visual_cursor().max(scroll) - scroll;
                 f.set_cursor_position(Position {
                     x: input_rect
@@ -820,6 +1169,23 @@ impl Component for Discovery {
                 let throbber = self.make_spinner();
                 let throbber_rect = Rect::new(input_rect.x.saturating_add(1), input_rect.y, 12, 1);
                 f.render_widget(throbber, throbber_rect);
+            }
+
+            // -- HOST DETAILS (follows the selection)
+            if self.details_open
+                && let Some(host) = self.selected_host()
+            {
+                let details = self.make_details(host);
+                let width = table_rect.width.saturating_mul(2) / 3;
+                let height = table_rect.height.saturating_sub(4).min(24);
+                let rect = Rect::new(
+                    table_rect.x + (table_rect.width - width) / 2,
+                    table_rect.y + (table_rect.height - height) / 2,
+                    width,
+                    height,
+                );
+                f.render_widget(Clear, rect);
+                f.render_widget(details, rect);
             }
         }
 
@@ -1042,5 +1408,128 @@ mod tests {
         d.update(Action::PortScanStarted(ip.clone())).unwrap();
         d.update(Action::PortScanDone(ip.clone())).unwrap();
         assert_eq!(ports_cell(d.host_ports.get(&ip), "*"), "-");
+    }
+
+    fn found(d: &mut Discovery, ip: &str, hostname: &str, vendor: &str, ports: &[u16]) {
+        let id = d.scan_id;
+        d.apply_update(
+            id,
+            DiscoveryUpdate::Host(ScannedIp {
+                ip: ip.to_string(),
+                mac: String::from("aa:bb:cc:dd:ee:ff"),
+                hostname: hostname.to_string(),
+                vendor: vendor.to_string(),
+            }),
+        );
+        d.update(Action::PortScanStarted(ip.to_string())).unwrap();
+        for p in ports {
+            d.update(Action::PortScan(ip.to_string(), *p)).unwrap();
+        }
+        d.update(Action::PortScanDone(ip.to_string())).unwrap();
+    }
+
+    fn shown(d: &Discovery) -> Vec<&str> {
+        d.visible_rows().iter().map(|h| h.ip.as_str()).collect()
+    }
+
+    fn lab() -> Discovery {
+        let mut d = Discovery::new();
+        found(&mut d, "10.0.0.2", "", "Apple", &[]);
+        found(&mut d, "10.0.0.10", "nas", "Synology", &[22, 80, 443]);
+        found(&mut d, "10.0.0.3", "printer", "", &[8080]);
+        d
+    }
+
+    #[test]
+    fn jump_index_pages_and_ends_without_wrapping() {
+        assert_eq!(jump_index(Some(3), 25, &Action::PageDown), Some(13));
+        assert_eq!(jump_index(Some(20), 25, &Action::PageDown), Some(24));
+        assert_eq!(jump_index(Some(3), 25, &Action::PageUp), Some(0));
+        assert_eq!(jump_index(None, 25, &Action::Bottom), Some(24));
+        assert_eq!(jump_index(Some(9), 25, &Action::Top), Some(0));
+        // -- stale selection past a shrunk list
+        assert_eq!(jump_index(Some(40), 5, &Action::PageUp), Some(0));
+        assert_eq!(jump_index(Some(1), 0, &Action::Bottom), None);
+        assert_eq!(jump_index(Some(1), 5, &Action::Down), None);
+    }
+
+    #[test]
+    fn filter_matches_any_field_including_ports() {
+        let mut d = lab();
+        let mut filter = |text: &str| {
+            d.filter_input = Input::default().with_value(text.to_string());
+            shown(&d).into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        assert_eq!(filter("SYNO"), ["10.0.0.10"]);
+        assert_eq!(filter("8080"), ["10.0.0.3"]);
+        assert_eq!(filter("443"), ["10.0.0.10"]);
+        assert_eq!(filter("10.0.0."), ["10.0.0.2", "10.0.0.3", "10.0.0.10"]);
+        assert_eq!(filter("aa:bb").len(), 3);
+        assert!(filter("nothing").is_empty());
+    }
+
+    #[test]
+    fn sort_cycles_and_keeps_the_selected_host() {
+        let mut d = lab();
+        d.update(Action::TabChange(TabsEnum::Discovery)).unwrap();
+        d.select_in_table(2); // 10.0.0.10
+        assert_eq!(d.selected_ip().as_deref(), Some("10.0.0.10"));
+
+        d.update(Action::Sort).unwrap(); // hostname, empty last
+        assert_eq!(shown(&d), ["10.0.0.10", "10.0.0.3", "10.0.0.2"]);
+        assert_eq!(d.selected_ip().as_deref(), Some("10.0.0.10"));
+        d.update(Action::Sort).unwrap(); // vendor, empty last
+        assert_eq!(shown(&d), ["10.0.0.2", "10.0.0.10", "10.0.0.3"]);
+        d.update(Action::Sort).unwrap(); // most open ports first
+        assert_eq!(shown(&d), ["10.0.0.10", "10.0.0.3", "10.0.0.2"]);
+        d.update(Action::Sort).unwrap(); // back to ip
+        assert_eq!(shown(&d), ["10.0.0.2", "10.0.0.3", "10.0.0.10"]);
+        assert_eq!(d.selected_ip().as_deref(), Some("10.0.0.10"));
+    }
+
+    #[test]
+    fn filter_input_enter_keeps_esc_clears_and_details_toggle() {
+        use ratatui::crossterm::event::KeyModifiers;
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut d = lab();
+        d.update(Action::TabChange(TabsEnum::Discovery)).unwrap();
+
+        // -- `/` then typing filters live; keys don't leak as actions
+        d.update(Action::Filter).unwrap();
+        assert_eq!(d.mode, Mode::Input);
+        for c in "nas".chars() {
+            assert_eq!(d.handle_key_events(key(KeyCode::Char(c))).unwrap(), None);
+        }
+        assert_eq!(shown(&d), ["10.0.0.10"]);
+        assert_eq!(
+            d.handle_key_events(key(KeyCode::Enter)).unwrap(),
+            Some(Action::ModeChange(Mode::Normal))
+        );
+        d.update(Action::ModeChange(Mode::Normal)).unwrap();
+        assert_eq!(shown(&d), ["10.0.0.10"]); // kept
+
+        // -- Enter opens the details of the selected host, Esc closes them,
+        // -- a second Esc clears the filter
+        d.update(Action::Select).unwrap();
+        assert!(d.details_open);
+        assert_eq!(d.selected_ip().as_deref(), Some("10.0.0.10"));
+        d.update(Action::Back).unwrap();
+        assert!(!d.details_open);
+        assert_eq!(shown(&d).len(), 1);
+        d.update(Action::Back).unwrap();
+        assert_eq!(shown(&d).len(), 3);
+        assert_eq!(d.selected_ip().as_deref(), Some("10.0.0.10"));
+
+        // -- Esc while typing drops the filter
+        d.update(Action::Filter).unwrap();
+        d.handle_key_events(key(KeyCode::Char('x'))).unwrap();
+        assert!(shown(&d).is_empty());
+        d.handle_key_events(key(KeyCode::Esc)).unwrap();
+        assert_eq!(shown(&d).len(), 3);
+
+        // -- `i` still edits the CIDR
+        d.update(Action::ModeChange(Mode::Normal)).unwrap();
+        d.update(Action::ModeChange(Mode::Input)).unwrap();
+        assert_eq!(d.input_target, InputTarget::Cidr);
     }
 }

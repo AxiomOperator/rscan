@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::Component;
-use super::discovery::{Discovery, ScannedIp, next_index, previous_index};
+use super::discovery::{Discovery, ScannedIp, jump_index, next_index, previous_index};
 use crate::enums::COMMON_PORTS;
 use crate::scan_core::ports::{
     DEFAULT_DETECT_TIMEOUT, PortScanOptions, PortService, ScanTechnique, all_ports,
@@ -44,8 +44,6 @@ pub struct ScannedIpPorts {
 /// Result of a spawned port-scan task, kept off the global `Action` enum
 /// and drained on every `update`.
 enum ScanMsg {
-    /// Service detection results for the host with this IP.
-    Services(String, Vec<PortService>),
     /// Note for the host with this IP (technique fallback, scan error).
     Note(String, String),
 }
@@ -220,7 +218,8 @@ impl Ports {
             // -- then identify what runs on the open ports
             if !open_ports.is_empty() {
                 let services = detect_services(ip, None, &open_ports, DEFAULT_DETECT_TIMEOUT).await;
-                let _ = msg_tx.send(ScanMsg::Services(ip_key, services));
+                // -- an action, so the discovery tab's host details see them too
+                let _ = tx.send(Action::PortServices(ip_key, services));
             }
         });
     }
@@ -244,12 +243,6 @@ impl Ports {
     fn drain_messages(&mut self) {
         while let Ok(msg) = self.msg_rx.try_recv() {
             match msg {
-                ScanMsg::Services(ip, services) => {
-                    if let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == ip) {
-                        entry.services = services;
-                        entry.detecting = false;
-                    }
-                }
                 ScanMsg::Note(ip, note) => {
                     if let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == ip) {
                         entry.note = Some(note);
@@ -459,6 +452,12 @@ impl Component for Ports {
                 ));
             }
 
+            if let Some(index) =
+                jump_index(self.list_state.selected(), self.ip_ports.len(), &action)
+            {
+                self.select_in_list(index);
+            }
+
             if let Action::ScanCidr = action {
                 self.scan_selected();
             }
@@ -472,6 +471,13 @@ impl Component for Ports {
             if let Action::TogglePortRange = action {
                 self.all_ports = !self.all_ports;
             }
+        }
+
+        if let Action::PortServices(ref ip, ref services) = action
+            && let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == *ip)
+        {
+            entry.services = services.clone();
+            entry.detecting = false;
         }
 
         if let Action::PortScan(ref ip, port) = action {

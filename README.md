@@ -35,6 +35,19 @@
 
 ## TUI keys
 
+Moving around the results: ↑/↓ (or `j`/`k`) one row, PgUp/PgDn ten rows, Home/End first/last row — in every list.
+
+On the Discovery tab:
+
+| key | |
+|---|---|
+| `/` | filter hosts as you type: matches IP, MAC, hostname, vendor or an open port (`/nas`, `/8080`); Enter keeps the filter, Esc drops it |
+| `o` | sort by ip → hostname → vendor → most open ports |
+| Enter | details of the selected host: addresses, vendor, open ports with service and banner; ↑/↓ moves to the next host, Esc closes |
+| Esc | close the details, then clear the filter |
+
+On the Packets tab `/` searches the log (same as `i`).
+
 Besides the keys shown in each panel: on the Discovery tab, `s` scans and `m` cycles the discovery method (auto, ARP, ICMP, both) — every host found is port-scanned on the common ports (4 hosts at a time) and its open ports show in the `ports` column; on the Ports tab, `t` toggles connect/SYN scanning and `a` toggles common/all ports.
 
 ## Packet capture

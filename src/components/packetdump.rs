@@ -1486,6 +1486,21 @@ impl Component for PacketDump {
                 self.capture_filter_error = None;
             }
 
+            // -- page / first / last row
+            if let Some(index) =
+                super::discovery::jump_index(self.table_state.selected(), self.view_len(), &action)
+            {
+                self.select_in_table(index);
+            }
+
+            // -- `/` searches, like `i`
+            if let Action::Filter = action
+                && self.mode == Mode::Normal
+                && let Some(tx) = &self.action_tx
+            {
+                let _ = tx.send(Action::ModeChange(Mode::Input));
+            }
+
             // -- edit the capture filter
             if let Action::CaptureFilterInput = action
                 && self.mode == Mode::Normal
