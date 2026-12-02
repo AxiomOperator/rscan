@@ -10,3 +10,6 @@ target/
 *.pdb
 
 .pi
+
+# Claude Code agent worktrees
+.claude/worktrees/

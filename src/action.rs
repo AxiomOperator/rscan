@@ -8,7 +8,11 @@ use std::fmt;
 use std::net::IpAddr;
 
 use crate::{
-    components::{packetdump::ArpPacketData, wifi_interface::WifiConn, wifi_scan::WifiInfo},
+    components::{
+        discovery::{DiscoveryUpdate, ScannedIp},
+        wifi_interface::WifiConn,
+        wifi_scan::WifiInfo,
+    },
     enums::{ExportData, PacketTypeEnum, PacketsInfoTypesEnum, TabsEnum},
     mode::Mode,
 };
@@ -37,21 +41,24 @@ pub enum Action {
     InterfaceSwitch,
     ScanCidr,
     ActiveInterface(NetworkInterface),
-    ArpRecieve(ArpPacketData),
     Scan(Vec<WifiInfo>),
     /// Result of a background `iw dev <if> info` poll (`None`: no
     /// connected WiFi interface found).
     WifiInterfaceInfo(Option<WifiConn>),
     AppModeChange(Mode),
     ModeChange(Mode),
-    /// Alive host from a discovery scan, tagged with the scan generation
-    /// so results of an aborted scan can be dropped.
-    PingIp(u64, String),
-    ArpRetry(String),
-    HostnameUpdate(String, String),
-    /// One host of a discovery scan processed (scan generation tag).
-    CountIp(u64),
-    CidrError,
+    /// Discovery scan update, tagged with the scan generation so updates
+    /// of a cancelled scan can be dropped.
+    Discovery(u64, DiscoveryUpdate),
+    /// A host of the current discovery scan appeared or changed (full row;
+    /// consumers upsert by IP). Emitted by the discovery component.
+    DiscoveredHost(ScannedIp),
+    /// Cycle the discovery method (auto/arp/icmp/both).
+    CycleDiscoveryMethod,
+    /// Toggle the port scan technique (connect/SYN).
+    TogglePortTechnique,
+    /// Toggle the scanned port set (common/all).
+    TogglePortRange,
     PacketDump(DateTime<Local>, PacketsInfoTypesEnum, PacketTypeEnum),
     /// Open port found for the host with this IP.
     PortScan(String, u16),
@@ -98,6 +105,9 @@ impl<'de> Deserialize<'de> for Action {
                     "Dump" => Ok(Action::DumpToggle),
                     "Interface" => Ok(Action::InterfaceSwitch),
                     "Scan" => Ok(Action::ScanCidr),
+                    "DiscoveryMethod" => Ok(Action::CycleDiscoveryMethod),
+                    "PortTechnique" => Ok(Action::TogglePortTechnique),
+                    "PortRange" => Ok(Action::TogglePortRange),
                     "Clear" => Ok(Action::Clear),
                     "Up" => Ok(Action::Up),
                     "Down" => Ok(Action::Down),
@@ -123,23 +133,6 @@ impl<'de> Deserialize<'de> for Action {
                     data if data.starts_with("Error(") => {
                         let error_msg = data.trim_start_matches("Error(").trim_end_matches(')');
                         Ok(Action::Error(error_msg.to_string()))
-                    }
-                    data if data.starts_with("HostnameUpdate(") => {
-                        let inner = data
-                            .trim_start_matches("HostnameUpdate(")
-                            .trim_end_matches(')');
-                        let parts: Vec<&str> = inner.splitn(2, ",").collect();
-                        if parts.len() == 2 {
-                            Ok(Action::HostnameUpdate(
-                                parts[0].trim().to_string(),
-                                parts[1].trim().to_string(),
-                            ))
-                        } else {
-                            Err(E::custom(format!(
-                                "Invalid HostnameUpdate format: {}",
-                                value
-                            )))
-                        }
                     }
                     data if data.starts_with("Resize(") => {
                         let parts: Vec<&str> = data

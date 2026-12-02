@@ -1,35 +1,27 @@
-use cidr::{IpCidr, Ipv6Cidr};
+use cidr::IpCidr;
 use color_eyre::eyre::Result;
 
 use pnet::datalink::NetworkInterface;
 
 use ratatui::layout::Position;
 use ratatui::{prelude::*, widgets::*};
-#[cfg(target_os = "linux")]
-use std::io::ErrorKind;
-#[cfg(not(target_os = "linux"))]
-use std::net::Ipv6Addr;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::net::IpAddr;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use super::Component;
-#[cfg(target_os = "linux")]
-use crate::scan_core::discovery::read_ipv6_neighbor_cache;
-#[cfg(target_os = "linux")]
-use crate::scan_core::{ndp, ping6};
 use crate::{
     action::Action,
-    components::packetdump::ArpPacketData,
     config::DEFAULT_BORDER_STYLE,
     enums::TabsEnum,
     layout::get_vertical_layout,
     mode::Mode,
-    scan_core::discovery::{
-        PingEvent, RAW_ICMPV6_ROOT_REQUIRED, is_root_required_abort, load_oui, ping_sweep,
-        ping_sweep_v6, read_arp_cache, resolve_hostname, send_arp_request, vendor_for_mac,
+    scan_core::{
+        HostEntry,
+        discovery::{
+            DiscoveryEvent, DiscoveryMethod, DiscoveryOptions, RAW_ICMPV6_ROOT_REQUIRED,
+            is_root_required_abort, scan_hosts_with_events,
+        },
     },
     tui::Frame,
     utils::{MAX_CIDR_HOSTS, cidr_size_hint},
@@ -41,20 +33,9 @@ use tui_input::backend::crossterm::EventHandler;
 static INPUT_SIZE: usize = 30;
 static DEFAULT_IP: &str = "192.168.1.0/24";
 const SPINNER_SYMBOLS: [&str; 6] = ["⠷", "⠯", "⠟", "⠻", "⠽", "⠾"];
-
-/// Status label shown in the table title while a v6 scan of a large prefix
-/// runs (there is no per-host progress to count in that mode).
-const V6_ND_STATUS: &str = "neighbor discovery (large prefix)";
-/// At most this many hosts are enumerated address-by-address in a v6 scan
-/// (/120 or longer); shorter prefixes use neighbor discovery — mirrors
-/// `scan_core::discovery::V6_ENUM_MAX_PREFIX`.
-const V6_ENUM_MAX_HOSTS: u64 = 256;
-/// How long the ff02::1 multicast echo collects answers in
-/// neighbor-discovery mode.
-const V6_MULTICAST_WINDOW: Duration = Duration::from_secs(2);
-/// Settle time before the MAC merge at v6 scan end (NS/NA capture and the
-/// 1s/2s/3s ND retries need a moment after discovery finishes).
-const V6_SETTLE: Duration = Duration::from_secs(3);
+/// Status label in the table title while the scan settles (late ARP/NDP
+/// replies, batched mDNS, reverse DNS).
+const SETTLING_STATUS: &str = "settling";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScannedIp {
@@ -64,19 +45,58 @@ pub struct ScannedIp {
     pub vendor: String,
 }
 
-/// Which strategy a v6 scan uses, decided from the host count the CIDR
-/// spans (`cidr_size_hint`): enumerated for at most 256 hosts (/120 or
-/// longer), neighbor discovery for everything shorter (incl. ::/0).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum V6ScanMode {
-    Enumerated,
-    NeighborDiscovery,
+impl From<HostEntry> for ScannedIp {
+    fn from(entry: HostEntry) -> Self {
+        Self {
+            ip: entry.ip,
+            mac: entry.mac,
+            hostname: entry.hostname,
+            vendor: entry.vendor,
+        }
+    }
 }
 
-fn v6_scan_mode(cidr: &Ipv6Cidr) -> V6ScanMode {
-    match cidr_size_hint(IpCidr::V6(*cidr)) {
-        Some(hosts) if hosts <= V6_ENUM_MAX_HOSTS => V6ScanMode::Enumerated,
-        _ => V6ScanMode::NeighborDiscovery,
+/// Discovery scan progress forwarded from the scan task to the component
+/// (wrapped in [`Action::Discovery`] with the scan generation).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiscoveryUpdate {
+    /// A host appeared or one of its fields was filled (full current row).
+    Host(ScannedIp),
+    /// Probing progress, in probes (not hosts).
+    Progress { done: u64, total: u64 },
+    /// Probing finished; late replies and name lookups are settling.
+    Settling,
+    /// The scan ended, with an inline error message when it failed.
+    Finished(Option<String>),
+}
+
+impl From<DiscoveryEvent> for DiscoveryUpdate {
+    fn from(event: DiscoveryEvent) -> Self {
+        match event {
+            DiscoveryEvent::Host(entry) => Self::Host(entry.into()),
+            DiscoveryEvent::Progress { done, total } => Self::Progress { done, total },
+            DiscoveryEvent::Settling => Self::Settling,
+        }
+    }
+}
+
+/// Next discovery method in the `m` key cycle.
+fn next_method(method: DiscoveryMethod) -> DiscoveryMethod {
+    match method {
+        DiscoveryMethod::Auto => DiscoveryMethod::Arp,
+        DiscoveryMethod::Arp => DiscoveryMethod::Icmp,
+        DiscoveryMethod::Icmp => DiscoveryMethod::Both,
+        DiscoveryMethod::Both => DiscoveryMethod::Auto,
+    }
+}
+
+/// Inline message for a failed scan. The raw-ICMPv6 privilege abort keeps
+/// its shared wording; `Action::Error` is never used (it quits the app).
+fn scan_error_message(err: &color_eyre::eyre::Report) -> String {
+    if is_root_required_abort(err) {
+        RAW_ICMPV6_ROOT_REQUIRED.to_string()
+    } else {
+        format!("Scan failed: {err}")
     }
 }
 
@@ -85,8 +105,7 @@ fn v6_scan_mode(cidr: &Ipv6Cidr) -> V6ScanMode {
 /// of those with a trailing `%interface` zone for link-local scope (e.g.
 /// "fe80::/64%eno1"). Mirrors the CLI `parse_cidr` semantics: the zone,
 /// when present, must name an existing interface and is stripped before
-/// the CIDR parse. Returns the CIDR plus the zone (v6 interface
-/// selection).
+/// the CIDR parse. Returns the CIDR plus the zone (interface selection).
 fn parse_cidr_with_zone(input: &str) -> Result<(IpCidr, Option<String>), String> {
     let (addr_part, zone) = match input.split_once('%') {
         None => (input, None),
@@ -142,34 +161,32 @@ fn oversized_cidr_error(cidr: IpCidr) -> Option<String> {
     }
 }
 
-/// Sort scanned rows by IP — std `Ord` orders IPv4 before IPv6 and
-/// numerically within a family, so mixed tables stay grouped.
-fn sort_scanned_ips(ips: &mut [ScannedIp]) {
-    ips.sort_by(|a, b| {
-        let a_ip = a.ip.parse::<IpAddr>().ok();
-        let b_ip = b.ip.parse::<IpAddr>().ok();
-        a_ip.cmp(&b_ip)
-    });
+/// First interface with an address inside `cidr` or a network covering
+/// its first address.
+fn interface_for_range(interfaces: &[NetworkInterface], cidr: IpCidr) -> Option<NetworkInterface> {
+    let first = cidr.first_address();
+    interfaces
+        .iter()
+        .find(|intf| {
+            intf.ips
+                .iter()
+                .any(|net| cidr.contains(&net.ip()) || net.contains(first))
+        })
+        .cloned()
 }
 
-/// Bridge between the spawned v6 scan task and the component. The fixed
-/// `Action` set has no v6 variants (and `Action::Error` would quit the
-/// app), so the task pushes discovered rows and scan completion into this
-/// shared overlay; the component drains it on `Action::Tick`.
-#[derive(Default)]
-struct ScanOverlay {
-    /// Discovered rows (inserted by the component) and captured-NS/NA MAC
-    /// fills (merged fill-only).
-    rows: Vec<ScannedIp>,
-    /// Inline scan error from the task (e.g. raw ICMPv6 needs root),
-    /// drained on Tick into the component's `scan_error` — the same inline
-    /// mechanism as setup errors (never `Action::Error`, which quits the
-    /// app).
-    error: Option<String>,
-    /// Set by the task when the scan finished — sweep + settle in
-    /// enumerated mode, multicast window + settle in ND mode. Completion
-    /// is always task-controlled so scan-end always fires.
-    done: bool,
+/// Insert `row` or replace the row with the same IP (the core reports the
+/// full current entry), keeping the table sorted by IP — std `Ord` orders
+/// IPv4 before IPv6 and numerically within a family. Returns whether the
+/// row is new.
+fn upsert_row(rows: &mut Vec<ScannedIp>, row: ScannedIp) -> bool {
+    if let Some(existing) = rows.iter_mut().find(|item| item.ip == row.ip) {
+        *existing = row;
+        return false;
+    }
+    rows.push(row);
+    rows.sort_by_key(|item| item.ip.parse::<IpAddr>().ok());
+    true
 }
 
 pub struct Discovery {
@@ -177,41 +194,30 @@ pub struct Discovery {
     active_interface: Option<NetworkInterface>,
     action_tx: Option<UnboundedSender<Action>>,
     scanned_ips: Vec<ScannedIp>,
-    ip_num: u64,
-    /// Generation of the current scan; `PingIp` / `CountIp` carrying a
-    /// different id come from an aborted scan and are dropped.
+    /// Probe progress `(done, total)` of the running scan.
+    progress: (u64, u64),
+    /// Generation of the current scan; [`Action::Discovery`] updates
+    /// carrying a different id come from a cancelled scan and are dropped.
     scan_id: u64,
     input: Input,
     cidr: Option<IpCidr>,
-    /// `%interface` zone parsed from the input — selects the interface a
-    /// v6 scan runs on. Mirrors the CLI, where the zone interface is used
-    /// when `--interface` is absent: the TUI preselects the active
-    /// interface, so an explicit zone naming a different interface wins.
-    v6_zone: Option<String>,
-    /// Inline error for v6 scan setup problems (e.g. no IPv6 address on
-    /// the interface). Rendered like `cidr_error` — `Action::Error` quits
-    /// the app and must not be used for this.
+    /// `%interface` zone parsed from the input — selects the interface the
+    /// scan runs on. The TUI preselects the active interface, so an
+    /// explicit zone naming a different interface wins (mirrors the CLI).
+    zone: Option<String>,
+    /// IPv4 probing method (`m` cycles it); other options are defaults.
+    method: DiscoveryMethod,
+    /// Inline scan error (setup or core failure). `Action::Error` quits the
+    /// app and must not be used for this.
     scan_error: Option<String>,
-    /// Status label shown in the table title while a v6
-    /// neighbor-discovery scan runs.
-    scan_status: Option<String>,
-    /// Bridge to the spawned v6 scan task (see [`ScanOverlay`]).
-    scan_overlay: Arc<Mutex<ScanOverlay>>,
-    /// Name of the interface the running v6 scan uses (the settle-time
-    /// neighbor-cache read is filtered by it).
-    #[cfg(target_os = "linux")]
-    v6_scan_interface: Option<String>,
-    /// Component-owned NS/NA listener for the running v6 scan. Kept here
-    /// instead of inside the task so an aborted scan cannot leak its
-    /// blocking thread — the settle merge at scan end reads its snapshot
-    /// and stops it.
-    #[cfg(target_os = "linux")]
-    v6_listener: Option<ndp::NdpListener>,
+    /// Status label shown instead of the progress counter (settle phase).
+    scan_status: Option<&'static str>,
     cidr_error: bool,
     is_scanning: bool,
     mode: Mode,
-    task: JoinHandle<()>,
-    oui: Option<&'static crate::scan_core::oui::OuiDb>,
+    /// The running scan; aborting it drops the core future, which stops
+    /// its capture threads and lookup tasks.
+    task: Option<JoinHandle<()>>,
     table_state: TableState,
     scrollbar_state: ScrollbarState,
     spinner_index: usize,
@@ -228,25 +234,20 @@ impl Discovery {
         Self {
             active_tab: TabsEnum::Discovery,
             active_interface: None,
-            task: tokio::spawn(async {}),
+            task: None,
             action_tx: None,
             scanned_ips: Vec::new(),
-            ip_num: 0,
+            progress: (0, 0),
             scan_id: 0,
             input: Input::default().with_value(String::from(DEFAULT_IP)),
             cidr: None,
-            v6_zone: None,
+            zone: None,
+            method: DiscoveryMethod::default(),
             scan_error: None,
             scan_status: None,
-            scan_overlay: Arc::new(Mutex::new(ScanOverlay::default())),
-            #[cfg(target_os = "linux")]
-            v6_scan_interface: None,
-            #[cfg(target_os = "linux")]
-            v6_listener: None,
             cidr_error: false,
             is_scanning: false,
             mode: Mode::Normal,
-            oui: None,
             table_state: {
                 let mut state = TableState::default();
                 state.select(Some(0));
@@ -264,44 +265,63 @@ impl Discovery {
     fn set_cidr(&mut self, cidr_str: String, scan: bool) {
         match parse_cidr_with_zone(&cidr_str) {
             Ok((ip_cidr, zone)) => {
-                // -- refuse instead of building millions of ping futures
+                // -- refuse instead of building millions of probes
                 if let Some(message) = oversized_cidr_error(ip_cidr) {
                     self.cidr = None;
                     self.scan_error = Some(message);
                     return;
                 }
                 self.cidr = Some(ip_cidr);
-                self.v6_zone = zone;
+                self.zone = zone;
                 if scan {
                     self.scan();
                 }
             }
-            Err(_) => {
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(Action::CidrError);
-                }
-            }
+            Err(_) => self.cidr_error = true,
         }
     }
 
     fn reset_scan(&mut self) {
         self.scanned_ips.clear();
-        self.ip_num = 0;
+        self.progress = (0, 0);
+        self.set_scrollbar_height();
     }
 
-    /// Stop the running scan (if any) and clear all scanning state: aborts
-    /// the task, bumps the scan generation so already-queued `PingIp` /
-    /// `CountIp` actions of the old scan are dropped, and swaps in a fresh
-    /// v6 overlay so an old task still holding the previous one cannot
-    /// leak rows or completion into the next scan.
+    /// Stop the running scan (if any): aborting the task drops the core
+    /// future (capture threads and lookups stop with it) and bumping the
+    /// generation drops its already-queued updates.
     fn cancel_scan(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
         self.scan_id = self.scan_id.wrapping_add(1);
         self.is_scanning = false;
-        self.scan_overlay = Arc::new(Mutex::new(ScanOverlay::default()));
-        #[cfg(target_os = "linux")]
-        self.stop_v6_listener();
         self.scan_status = None;
+    }
+
+    /// The interface to scan on: the input's `%zone` when given, else the
+    /// active interface, else an interface with an address in (or a
+    /// network covering) the range — e.g. `lo` for 127.0.0.0/30, which is
+    /// never an active interface. v6 scans need an IPv6 address on it.
+    fn scan_interface(&self, cidr: IpCidr) -> Result<NetworkInterface, String> {
+        let interface = match self.zone.as_deref() {
+            Some(zone_name) => pnet::datalink::interfaces()
+                .into_iter()
+                .find(|i| i.name == zone_name)
+                .ok_or_else(|| format!("Interface '{zone_name}' not found — scan skipped"))?,
+            None => self
+                .active_interface
+                .clone()
+                .or_else(|| interface_for_range(&pnet::datalink::interfaces(), cidr))
+                .ok_or_else(|| "No active interface — scan skipped".to_string())?,
+        };
+        if cidr.is_ipv6() && !interface.ips.iter().any(|ip| ip.is_ipv6()) {
+            return Err(format!(
+                "Interface '{}' has no IPv6 address — scan skipped",
+                interface.name
+            ));
+        }
+        Ok(interface)
     }
 
     fn scan(&mut self) {
@@ -315,433 +335,58 @@ impl Discovery {
         let Some(tx) = self.action_tx.clone() else {
             return;
         };
-        match cidr {
-            IpCidr::V4(cidr) => {
-                self.is_scanning = true;
-                let scan_id = self.scan_id;
-
-                // -- ping sweep now lives in scan_core::discovery; the component
-                // just translates core events into actions.
-                self.task = tokio::spawn(async move {
-                    let on_event = move |event: PingEvent| match event {
-                        PingEvent::Alive(ip) => {
-                            let _ = tx.send(Action::PingIp(scan_id, ip.to_string()));
-                            let _ = tx.send(Action::CountIp(scan_id));
-                        }
-                        PingEvent::Done => {
-                            let _ = tx.send(Action::CountIp(scan_id));
-                        }
-                    };
-                    let _ = ping_sweep(&cidr, Duration::from_secs(2), on_event).await;
-                });
-            }
-            IpCidr::V6(cidr) => self.scan_v6(cidr, tx),
-        };
-    }
-
-    /// IPv6 scan flow. Interface selection mirrors the CLI: the `%zone`
-    /// from the input names the interface to scan on (the CLI uses the
-    /// zone interface when `--interface` is absent; the TUI preselects the
-    /// active interface, so an explicit zone naming a different interface
-    /// wins for the v6 scan). The chosen interface must have an IPv6
-    /// address — otherwise the scan is skipped with an inline error
-    /// (`Action::Error` quits the app, so it is never used here).
-    fn scan_v6(&mut self, cidr: Ipv6Cidr, tx: UnboundedSender<Action>) {
-        let interface = match self.v6_zone.as_deref() {
-            Some(zone_name) => {
-                match pnet::datalink::interfaces()
-                    .into_iter()
-                    .find(|i| i.name == zone_name)
-                {
-                    Some(interface) => interface,
-                    None => {
-                        self.scan_error =
-                            Some(format!("Interface '{zone_name}' not found — scan skipped"));
-                        return;
-                    }
-                }
-            }
-            None => match self.active_interface.clone() {
-                Some(interface) => interface,
-                None => {
-                    self.scan_error = Some("No active interface — scan skipped".to_string());
-                    return;
-                }
-            },
-        };
-        if !interface.ips.iter().any(|ip| ip.is_ipv6()) {
-            self.scan_error = Some(format!(
-                "Interface '{}' has no IPv6 address — scan skipped",
-                interface.name
-            ));
-            return;
-        }
-
-        // -- NS/NA capture alongside the scan (Linux only, best-effort:
-        // the datalink channel needs root/CAP_NET_RAW)
-        #[cfg(target_os = "linux")]
-        {
-            self.v6_scan_interface = Some(interface.name.clone());
-            self.v6_listener = ndp::NdpListener::start(&interface).ok();
-        }
-
-        self.is_scanning = true;
-        let overlay = self.scan_overlay.clone();
-
-        match v6_scan_mode(&cidr) {
-            V6ScanMode::Enumerated => self.spawn_v6_enumerated(cidr, interface, overlay, tx),
-            V6ScanMode::NeighborDiscovery => {
-                // -- no per-host progress exists in this mode; show what is
-                // happening instead of a counter so it doesn't look hung
-                self.scan_status = Some(V6_ND_STATUS.to_string());
-                self.spawn_v6_neighbor_discovery(interface.index, overlay);
-            }
-        }
-    }
-
-    /// Enumerated v6 scan (prefix /120 or longer, at most 256 hosts):
-    /// streams `ping_sweep_v6` events into the same actions the v4 sweep
-    /// uses — rows via `PingIp`, progress via `CountIp` (one count per
-    /// pinged address) — and ND-solicits each alive host so its MAC lands
-    /// in the listener / kernel cache during the settle window.
-    /// Completion is task-controlled: sweep + settle, then `overlay.done`.
-    fn spawn_v6_enumerated(
-        &mut self,
-        cidr: Ipv6Cidr,
-        interface: NetworkInterface,
-        overlay: Arc<Mutex<ScanOverlay>>,
-        tx: UnboundedSender<Action>,
-    ) {
-        let scan_id = self.scan_id;
-        self.task = tokio::spawn(async move {
-            #[cfg(target_os = "linux")]
-            let interface_for_events = interface.clone();
-            let on_event = move |event: PingEvent| match event {
-                PingEvent::Alive(IpAddr::V6(ip)) => {
-                    let _ = tx.send(Action::PingIp(scan_id, ip.to_string()));
-                    // -- ND-solicit the alive host so its MAC shows up in
-                    // the NS/NA capture during the settle window
-                    #[cfg(target_os = "linux")]
-                    if let Some(source_addr) = ndp::pick_source_v6(&interface_for_events, ip) {
-                        ndp::send_nd_with_retries(&interface_for_events, ip, source_addr);
-                    }
-                }
-                PingEvent::Alive(IpAddr::V4(_)) => {}
-                PingEvent::Done => {
-                    let _ = tx.send(Action::CountIp(scan_id));
-                }
-            };
-            // other errors keep the degraded behavior: the scan
-            // completes with whatever the sweep found
-            if let Err(e) = ping_sweep_v6(&cidr, &interface, Duration::from_secs(2), on_event).await
-                && is_root_required_abort(&e)
-            {
-                // raw ICMPv6 socket without privileges — surface inline
-                // (never Action::Error, which quits the app) and finish
-                // immediately; there is nothing to settle
-                let mut overlay_guard = overlay.lock().unwrap();
-                overlay_guard.error = Some(RAW_ICMPV6_ROOT_REQUIRED.to_string());
-                overlay_guard.done = true;
+        let interface = match self.scan_interface(cidr) {
+            Ok(interface) => interface,
+            Err(message) => {
+                self.scan_error = Some(message);
                 return;
             }
+        };
+        let options = DiscoveryOptions {
+            method: self.method,
+            ..Default::default()
+        };
 
-            // -- give NS/NA capture and the 1s/2s/3s ND retries (plus the
-            // component-side settle merge) a chance to settle
-            tokio::time::sleep(V6_SETTLE).await;
-            overlay.lock().unwrap().done = true;
-        });
-    }
-
-    /// Neighbor-discovery v6 scan (prefix shorter than /120, incl. ::/0):
-    /// never materializes the address list — an ICMPv6 multicast echo to
-    /// ff02::1 (Linux) wakes the LAN while the NS/NA listener captures
-    /// peers; discovered rows land in the overlay and MACs merge at settle
-    /// time (component-side, from the listener + kernel neighbor cache).
-    fn spawn_v6_neighbor_discovery(
-        &mut self,
-        interface_index: u32,
-        overlay: Arc<Mutex<ScanOverlay>>,
-    ) {
-        self.task = tokio::spawn(async move {
-            // -- the multicast echo blocks for the window — run it on a
-            // blocking thread. Linux only: raw ICMPv6 multicast is not
-            // available off-Linux, where the (empty) neighbor-cache read in
-            // the settle merge is the only source.
-            #[cfg(target_os = "linux")]
-            let echo_hosts = {
-                let window = V6_MULTICAST_WINDOW;
-                match tokio::task::spawn_blocking(move || {
-                    ping6::multicast_echo(interface_index, window)
-                })
-                .await
-                {
-                    Ok(Ok(found)) => found,
-                    Ok(Err(e)) if e.kind() == ErrorKind::PermissionDenied => {
-                        // raw ICMPv6 socket without privileges — surface
-                        // inline (never Action::Error) and finish
-                        // immediately; there is nothing to settle
-                        let mut overlay_guard = overlay.lock().unwrap();
-                        overlay_guard.error = Some(RAW_ICMPV6_ROOT_REQUIRED.to_string());
-                        overlay_guard.done = true;
-                        return;
-                    }
-                    // other setup failures and join errors keep the
-                    // degraded behavior: empty result, settle merge still
-                    // runs (same as the previous unwrap_or_default)
-                    Ok(Err(_)) | Err(_) => Vec::new(),
-                }
+        self.is_scanning = true;
+        self.progress = (0, cidr_size_hint(cidr).unwrap_or(0));
+        let scan_id = self.scan_id;
+        self.task = Some(tokio::spawn(async move {
+            let event_tx = tx.clone();
+            let on_event = move |event: DiscoveryEvent| {
+                let _ = event_tx.send(Action::Discovery(scan_id, event.into()));
             };
-            #[cfg(not(target_os = "linux"))]
-            let echo_hosts: Vec<Ipv6Addr> = Vec::new();
-
-            // -- let peers answering the echo emit NS/NA (captured by the
-            // listener) before the settle merge
-            tokio::time::sleep(V6_SETTLE).await;
-
-            {
-                let mut overlay_guard = overlay.lock().unwrap();
-                for ip in echo_hosts {
-                    overlay_guard.rows.push(ScannedIp {
-                        ip: ip.to_string(),
-                        mac: String::new(),
-                        hostname: String::new(),
-                        vendor: String::new(),
-                    });
-                }
-            }
-            overlay.lock().unwrap().done = true;
-        });
+            let result = scan_hosts_with_events(&cidr, &interface, &options, on_event).await;
+            let error = result.err().map(|e| scan_error_message(&e));
+            let _ = tx.send(Action::Discovery(scan_id, DiscoveryUpdate::Finished(error)));
+        }));
     }
 
-    fn process_mac(&mut self, arp_data: ArpPacketData) {
-        // Only accept ARP responses (not requests)
-        if arp_data.operation == pnet::packet::arp::ArpOperations::Reply
-            && let Some(n) = self
-                .scanned_ips
-                .iter_mut()
-                .find(|item| item.ip == arp_data.sender_ip.to_string())
-        {
-            n.mac = arp_data.sender_mac.to_string();
-
-            if let Some(oui) = &self.oui
-                && let Some(vendor) = oui.lookup(&n.mac)
-            {
-                n.vendor = vendor.to_string();
-            }
+    /// Apply one scan update. Updates of another generation (a cancelled
+    /// scan) are dropped. A new or changed host is forwarded to the other
+    /// components (ports tab) as [`Action::DiscoveredHost`].
+    fn apply_update(&mut self, scan_id: u64, update: DiscoveryUpdate) -> Option<Action> {
+        if scan_id != self.scan_id {
+            return None;
         }
-    }
-
-    /// Try to get MAC from the system's ARP cache (/proc/net/arp on Linux)
-    fn try_arp_cache(&mut self) {
-        for (ip_str, hw_addr_str) in read_arp_cache() {
-            // Check if this is a known scanned IP
-            if let Some(n) = self.scanned_ips.iter_mut().find(|item| item.ip == ip_str) {
-                // Only use if we don't have a MAC yet, or it's currently empty
-                if n.mac.is_empty() {
-                    n.mac = hw_addr_str;
-
-                    if let Some(oui) = &self.oui
-                        && let Some(vendor) = oui.lookup(&n.mac)
-                    {
-                        n.vendor = vendor.to_string();
-                    }
+        match update {
+            DiscoveryUpdate::Host(row) => {
+                if upsert_row(&mut self.scanned_ips, row.clone()) {
+                    self.set_scrollbar_height();
+                }
+                return Some(Action::DiscoveredHost(row));
+            }
+            DiscoveryUpdate::Progress { done, total } => self.progress = (done, total),
+            DiscoveryUpdate::Settling => self.scan_status = Some(SETTLING_STATUS),
+            DiscoveryUpdate::Finished(error) => {
+                self.task = None;
+                self.is_scanning = false;
+                self.scan_status = None;
+                if error.is_some() {
+                    self.scan_error = error;
                 }
             }
         }
-    }
-
-    /// Send ARP request for a specific IP and schedule retries if no response
-    fn send_arp_with_retry(&mut self, ip: &str) {
-        // Send another ARP request (blocking I/O — run on dedicated thread)
-        if let Ok(ipv4) = ip.parse::<Ipv4Addr>()
-            && let Some(intf) = &self.active_interface
-        {
-            let intf_clone = intf.clone();
-            tokio::task::spawn_blocking(move || {
-                send_arp_request(&intf_clone, ipv4);
-            });
-        }
-        // Try reading from kernel ARP cache as fallback
-        self.try_arp_cache();
-    }
-
-    /// Send an ARP request for `ip` and schedule ArpRetry actions at 1s, 2s, 3s
-    fn start_arp_resolution(&mut self, ip: &str) {
-        self.send_arp_with_retry(ip);
-
-        // Schedule retries at 1s, 2s, 3s if no ARP response received
-        let Some(tx) = self.action_tx.clone() else {
-            return;
-        };
-
-        for delay_secs in [1u64, 2, 3] {
-            let tx = tx.clone();
-            let ip = ip.to_string();
-            let delay = Duration::from_secs(delay_secs);
-
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let _ = tx.send(Action::ArpRetry(ip));
-            });
-        }
-    }
-
-    /// Vendor company name for a MAC via the loaded OUI database (empty
-    /// when unknown or no database).
-    fn vendor_for(&self, mac: &str) -> String {
-        self.oui
-            .and_then(|oui| vendor_for_mac(oui, mac))
-            .unwrap_or_default()
-    }
-
-    /// Merge one row coming from the v6 scan overlay: MAC fills never
-    /// overwrite (same rule as the ARP path); newly discovered hosts are
-    /// inserted, sorted in and get a non-blocking reverse-DNS lookup like
-    /// the v4 flow in `process_ip`.
-    fn merge_v6_row(&mut self, row: ScannedIp) {
-        let vendor = self.vendor_for(&row.mac);
-        if let Some(entry) = self.scanned_ips.iter_mut().find(|item| item.ip == row.ip) {
-            if !row.mac.is_empty() && entry.mac.is_empty() {
-                entry.mac = row.mac.clone();
-                entry.vendor = vendor;
-            }
-            return;
-        }
-
-        // -- reverse DNS for the newly discovered host (non-blocking, same
-        // shape as the v4 flow)
-        let ip = row.ip.clone();
-        if let Some(tx) = self.action_tx.clone() {
-            tokio::spawn(async move {
-                if let Ok(hip) = ip.parse::<IpAddr>()
-                    && let Some(host) = resolve_hostname(hip).await
-                {
-                    let _ = tx.send(Action::HostnameUpdate(ip, host));
-                }
-            });
-        }
-        self.scanned_ips.push(row);
-        sort_scanned_ips(&mut self.scanned_ips);
-        self.set_scrollbar_height();
-    }
-
-    /// Kernel neighbor-cache MAC fill from the v6 settle merge: fill-only,
-    /// the cache never registers hosts (mirrors the CLI scan).
-    fn apply_v6_cache_fill(&mut self, ip: &str, mac: &str) {
-        let vendor = self.vendor_for(mac);
-        if let Some(entry) = self.scanned_ips.iter_mut().find(|item| item.ip == ip)
-            && entry.mac.is_empty()
-        {
-            entry.mac = mac.to_string();
-            entry.vendor = vendor;
-        }
-    }
-
-    /// Drain the v6 scan overlay (runs on `Action::Tick`, which flows
-    /// continuously): merge pushed rows, and on task-controlled completion
-    /// run the settle merge (NS/NA listener + kernel neighbor cache), stop
-    /// the listener and finish the scan.
-    fn apply_scan_overlay(&mut self) {
-        let (rows, done, error) = {
-            let mut overlay = self.scan_overlay.lock().unwrap();
-            let rows = std::mem::take(&mut overlay.rows);
-            let error = std::mem::take(&mut overlay.error);
-            (rows, std::mem::take(&mut overlay.done), error)
-        };
-
-        // -- inline scan error from the task (same mechanism as the setup
-        // errors in `scan_v6` — never Action::Error)
-        if let Some(message) = error {
-            self.scan_error = Some(message);
-        }
-
-        for row in rows {
-            self.merge_v6_row(row);
-        }
-
-        if done {
-            #[cfg(target_os = "linux")]
-            self.settle_merge_v6();
-            self.is_scanning = false;
-            self.scan_status = None;
-            #[cfg(target_os = "linux")]
-            self.stop_v6_listener();
-        }
-    }
-
-    /// Settle merge at v6 scan end: captured NS/NA (inserts NDP-only
-    /// discovered hosts, fills MACs of known ones) + kernel neighbor cache
-    /// (fill-only). Mirrors the CLI's final merge.
-    #[cfg(target_os = "linux")]
-    fn settle_merge_v6(&mut self) {
-        let snapshot = self
-            .v6_listener
-            .as_ref()
-            .map(|listener| listener.snapshot())
-            .unwrap_or_default();
-        for (ip, mac) in snapshot {
-            self.merge_v6_row(ScannedIp {
-                ip: ip.to_string(),
-                mac: mac.to_string(),
-                hostname: String::new(),
-                vendor: String::new(),
-            });
-        }
-        let interface_name = self
-            .v6_scan_interface
-            .clone()
-            .or_else(|| self.active_interface.as_ref().map(|i| i.name.clone()))
-            .unwrap_or_default();
-        for (ip, mac) in read_ipv6_neighbor_cache(&interface_name) {
-            self.apply_v6_cache_fill(&ip.to_string(), &mac);
-        }
-    }
-
-    /// Stop the NS/NA listener, if one is running. `stop` awaits the
-    /// listener thread (async) — run it detached; the stop flag alone
-    /// makes the thread exit at its next read timeout.
-    #[cfg(target_os = "linux")]
-    fn stop_v6_listener(&mut self) {
-        if let Some(listener) = self.v6_listener.take() {
-            tokio::spawn(listener.stop());
-        }
-    }
-
-    fn process_ip(&mut self, ip: &str) {
-        // Send ARP request to get MAC address (now runs on blocking thread).
-        // ARP is v4-only — v6 rows get their MAC from the NS/NA listener /
-        // neighbor-cache merge at settle time.
-        if ip.parse::<Ipv4Addr>().is_ok() {
-            self.start_arp_resolution(ip);
-        }
-
-        // Do the initial DNS lookup asynchronously. The IP is added
-        // immediately with empty hostname; the retry mechanism will fill it
-        // in ~3s later. This avoids blocking the event loop.
-        if let (Some(tx), Ok(hip)) = (self.action_tx.clone(), ip.parse::<IpAddr>()) {
-            let ip_clone = ip.to_string();
-            tokio::spawn(async move {
-                if let Some(host) = resolve_hostname(hip).await {
-                    let _ = tx.send(Action::HostnameUpdate(ip_clone, host));
-                }
-            });
-        }
-
-        // Add the IP immediately (hostname will be filled in by the async DNS lookup above)
-        if !self.scanned_ips.iter().any(|item| item.ip == ip) {
-            self.scanned_ips.push(ScannedIp {
-                ip: ip.to_string(),
-                mac: String::new(),
-                hostname: String::new(),
-                vendor: String::new(),
-            });
-
-            // -- sorted by IpAddr: std Ord keeps IPv4 before IPv6 (same
-            // order as before for v4-only tables)
-            sort_scanned_ips(&mut self.scanned_ips);
-        }
-
-        self.set_scrollbar_height();
+        None
     }
 
     fn set_active_subnet(&mut self, intf: &NetworkInterface) {
@@ -763,56 +408,51 @@ impl Discovery {
         self.scrollbar_state = self.scrollbar_state.position(index);
     }
 
-    fn make_table<'a>(
-        scanned_ips: &'a Vec<ScannedIp>,
-        cidr: Option<IpCidr>,
-        ip_num: u64,
-        is_scanning: bool,
-        scan_status: Option<&'a str>,
-    ) -> Table<'a> {
+    fn make_table(&self) -> Table<'_> {
         let header = Row::new(vec!["ip", "mac", "hostname", "vendor"])
             .style(Style::default().fg(Color::Yellow))
             .top_margin(1)
             .bottom_margin(1);
-        let mut rows = Vec::new();
-        // -- host-count hint (None for huge v6 prefixes — ND mode shows the
-        // status label instead of a counter)
-        let cidr_length: u64 = cidr.and_then(cidr_size_hint).unwrap_or(0);
-
-        for sip in scanned_ips {
-            let ip = &sip.ip;
-            rows.push(Row::new(vec![
+        let rows = self.scanned_ips.iter().map(|sip| {
+            Row::new(vec![
                 Cell::from(Span::styled(
-                    format!("{ip:<2}"),
+                    format!("{:<2}", sip.ip),
                     Style::default().fg(Color::Blue),
                 )),
                 Cell::from(sip.mac.as_str().green()),
                 Cell::from(sip.hostname.as_str()),
                 Cell::from(sip.vendor.as_str().yellow()),
-            ]));
-        }
+            ])
+        });
 
         let mut scan_title = vec![
             Span::styled("|", Style::default().fg(Color::Yellow)),
             "◉ ".green(),
             Span::styled(
-                format!("{}", scanned_ips.len()),
+                format!("{}", self.scanned_ips.len()),
                 Style::default().fg(Color::Red),
             ),
             Span::styled("|", Style::default().fg(Color::Yellow)),
         ];
-        if is_scanning {
+        if self.is_scanning {
             scan_title.push(" ⣿(".yellow());
-            if let Some(status) = scan_status {
-                // neighbor-discovery mode has no per-host progress — show
-                // what the scan is doing instead so it doesn't look hung
+            if let Some(status) = self.scan_status {
                 scan_title.push(status.red());
             } else {
-                scan_title.push(format!("{}", ip_num).red());
-                scan_title.push(format!("/{}", cidr_length).green());
+                let (done, total) = self.progress;
+                scan_title.push(format!("{done}").red());
+                scan_title.push(format!("/{total}").green());
             }
             scan_title.push(")".yellow());
         }
+
+        let key = |k: &'static str| {
+            Span::styled(
+                k,
+                Style::default().add_modifier(Modifier::BOLD).fg(Color::Red),
+            )
+        };
+        let yellow = |t: String| Span::styled(t, Style::default().fg(Color::Yellow));
 
         Table::new(
             rows,
@@ -826,16 +466,18 @@ impl Discovery {
         .header(header)
         .block(
             Block::default()
-                .title_top(Line::from("|Discovery|").yellow().right_aligned())
+                .title_top(
+                    Line::from(format!("|Discovery: {}|", self.method))
+                        .yellow()
+                        .right_aligned(),
+                )
                 .title_bottom(
                     Line::from(vec![
-                        Span::styled("|", Style::default().fg(Color::Yellow)),
-                        Span::styled(
-                            "e",
-                            Style::default().add_modifier(Modifier::BOLD).fg(Color::Red),
-                        ),
-                        Span::styled("xport data", Style::default().fg(Color::Yellow)),
-                        Span::styled("|", Style::default().fg(Color::Yellow)),
+                        yellow("|".into()),
+                        key("e"),
+                        yellow("xport data|".into()),
+                        key("m"),
+                        yellow(format!("ethod: {}|", self.method)),
                     ])
                     .left_aligned(),
                 )
@@ -921,7 +563,7 @@ impl Discovery {
     }
 
     fn make_spinner(&self) -> Span<'_> {
-        let spinner = SPINNER_SYMBOLS[self.spinner_index];
+        let spinner = SPINNER_SYMBOLS[self.spinner_index % SPINNER_SYMBOLS.len()];
         Span::styled(
             format!("{spinner}scanning.."),
             Style::default().fg(Color::Yellow),
@@ -934,8 +576,6 @@ impl Component for Discovery {
         if self.cidr.is_none() {
             self.set_cidr(String::from(DEFAULT_IP), false);
         }
-        // -- init oui with embedded fresh database (via scan_core)
-        self.oui = load_oui();
         Ok(())
     }
 
@@ -971,102 +611,41 @@ impl Component for Discovery {
     }
 
     fn update(&mut self, action: Action) -> Result<Option<Action>> {
-        if self.is_scanning
-            && let Action::Tick = action
-        {
-            self.spinner_index = (self.spinner_index + 1) % SPINNER_SYMBOLS.len();
-        }
-
-        // -- custom actions (results of an aborted scan are dropped)
-        if let Action::PingIp(scan_id, ref ip) = action
-            && scan_id == self.scan_id
-        {
-            self.process_ip(ip);
-        }
-        // -- hostname retry update
-        if let Action::HostnameUpdate(ref ip, ref host) = action
-            && let Some(n) = self.scanned_ips.iter_mut().find(|item| item.ip == *ip)
-        {
-            n.hostname = host.clone();
-        }
-        // -- v6 scan task → component bridge: discovered rows, MAC fills
-        // and completion arrive through the overlay (the fixed Action set
-        // has no v6 variants)
-        if let Action::Tick = action {
-            self.apply_scan_overlay();
-        }
-
-        // -- count IPs
-        if let Action::CountIp(scan_id) = action
-            && scan_id == self.scan_id
-        {
-            self.ip_num += 1;
-
-            // -- expected total for the progress display. v4 uses the host
-            // count of the range; v6 completion is task-controlled via the
-            // scan overlay, so the sentinel just keeps the equality check
-            // from firing.
-            let ip_count = match self.cidr {
-                Some(cidr @ IpCidr::V4(_)) => cidr_size_hint(cidr).unwrap_or(u64::MAX),
-                Some(IpCidr::V6(_)) => u64::MAX,
-                None => 0,
-            };
-
-            if self.ip_num == ip_count {
-                self.is_scanning = false;
+        match action {
+            Action::Tick if self.is_scanning => {
+                self.spinner_index = (self.spinner_index + 1) % SPINNER_SYMBOLS.len();
             }
-        }
-        // -- CIDR error
-        if let Action::CidrError = action {
-            self.cidr_error = true;
-        }
-        // -- ARP packet recieved
-        if let Action::ArpRecieve(ref arp_data) = action {
-            self.process_mac(arp_data.clone());
-        }
-        // -- ARP retry: send another ARP request + try /proc/net/arp
-        if let Action::ArpRetry(ref ip) = action {
-            // Send another ARP request + try /proc/net/arp fallback
-            self.send_arp_with_retry(ip);
-        }
-        // -- Scan CIDR
-        if let Action::ScanCidr = action
-            && self.active_interface.is_some()
-            && !self.is_scanning
-            && self.active_tab == TabsEnum::Discovery
-        {
-            self.scan();
-        }
-        // -- active interface
-        if let Action::ActiveInterface(ref interface) = action {
-            let intf = interface.clone();
-            // -- stop the running scan (its results belong to the old
-            // interface), then update subnet input and clear old results
-            self.cancel_scan();
-            self.scan_error = None;
-            self.set_active_subnet(&intf);
-            self.reset_scan();
-            self.set_scrollbar_height();
-            self.active_interface = Some(intf);
-        }
-
-        if self.active_tab == TabsEnum::Discovery {
-            // -- prev & next select item in table
-            if let Action::Down = action {
+            // -- scan task updates (stale generations are dropped)
+            Action::Discovery(scan_id, update) => return Ok(self.apply_update(scan_id, update)),
+            Action::ScanCidr if !self.is_scanning && self.active_tab == TabsEnum::Discovery => {
+                self.scan();
+            }
+            Action::CycleDiscoveryMethod if self.active_tab == TabsEnum::Discovery => {
+                // -- applies to the next scan
+                self.method = next_method(self.method);
+            }
+            Action::ActiveInterface(intf) => {
+                // -- stop the running scan (its results belong to the old
+                // interface), then update subnet input and clear old results
+                self.cancel_scan();
+                self.scan_error = None;
+                self.set_active_subnet(&intf);
+                self.reset_scan();
+                self.active_interface = Some(intf);
+            }
+            Action::Down if self.active_tab == TabsEnum::Discovery => {
                 self.select_in_table(next_index(
                     self.table_state.selected(),
                     self.scanned_ips.len(),
                 ));
             }
-            if let Action::Up = action {
+            Action::Up if self.active_tab == TabsEnum::Discovery => {
                 self.select_in_table(previous_index(
                     self.table_state.selected(),
                     self.scanned_ips.len(),
                 ));
             }
-
-            // -- MODE CHANGE
-            if let Action::ModeChange(mode) = action {
+            Action::ModeChange(mode) if self.active_tab == TabsEnum::Discovery => {
                 // -- when scanning don't switch to input mode
                 if self.is_scanning && mode == Mode::Input {
                     if let Some(tx) = &self.action_tx {
@@ -1074,7 +653,6 @@ impl Component for Discovery {
                     }
                     return Ok(None);
                 }
-
                 if mode == Mode::Input {
                     self.cidr_error = false;
                     self.scan_error = None;
@@ -1084,13 +662,9 @@ impl Component for Discovery {
                 }
                 self.mode = mode;
             }
+            Action::TabChange(tab) => self.tab_changed(tab)?,
+            _ => {}
         }
-
-        // -- tab change
-        if let Action::TabChange(tab) = action {
-            self.tab_changed(tab)?;
-        }
-
         Ok(None)
     }
 
@@ -1105,22 +679,18 @@ impl Component for Discovery {
 
             // -- TABLE
             let mut table_rect = layout.bottom;
-            table_rect.y += 1;
+            table_rect.y = table_rect.y.saturating_add(1);
             table_rect.height = table_rect.height.saturating_sub(1);
 
-            let table = Self::make_table(
-                &self.scanned_ips,
-                self.cidr,
-                self.ip_num,
-                self.is_scanning,
-                self.scan_status.as_deref(),
-            );
-            f.render_stateful_widget(table, table_rect, &mut self.table_state);
+            let table = self.make_table();
+            let mut table_state = self.table_state;
+            f.render_stateful_widget(table, table_rect, &mut table_state);
+            self.table_state = table_state;
 
             // -- SCROLLBAR
             let scrollbar = Self::make_scrollbar();
             let mut scroll_rect = table_rect;
-            scroll_rect.y += 3;
+            scroll_rect.y = scroll_rect.y.saturating_add(3);
             scroll_rect.height = scroll_rect.height.saturating_sub(3);
             f.render_stateful_widget(
                 scrollbar,
@@ -1138,11 +708,19 @@ impl Component for Discovery {
                     .clone()
                     .unwrap_or_else(|| "CIDR parse error".to_string());
                 // same right edge as the fixed parse-error box, grown
-                // leftward to fit longer v6 setup messages
-                let width = (message.chars().count() as u16 + 2).max(18);
+                // leftward to fit longer messages (clamped to the space)
                 let right_edge = table_rect.width.saturating_sub(42);
-                let error_rect =
-                    Rect::new(right_edge.saturating_sub(width), table_rect.y + 1, width, 3);
+                let width = u16::try_from(message.chars().count())
+                    .unwrap_or(u16::MAX)
+                    .saturating_add(2)
+                    .max(18)
+                    .min(right_edge);
+                let error_rect = Rect::new(
+                    right_edge.saturating_sub(width),
+                    table_rect.y.saturating_add(1),
+                    width,
+                    3,
+                );
                 let block = self.make_error(&message);
                 f.render_widget(block, error_rect);
             }
@@ -1151,7 +729,7 @@ impl Component for Discovery {
             let input_size: u16 = INPUT_SIZE as u16;
             let input_rect = Rect::new(
                 table_rect.width.saturating_sub(input_size + 1),
-                table_rect.y + 1,
+                table_rect.y.saturating_add(1),
                 input_size,
                 3,
             );
@@ -1165,22 +743,21 @@ impl Component for Discovery {
             f.render_widget(block, input_rect);
 
             // -- cursor
-            match self.mode {
-                Mode::Input => {
-                    f.set_cursor_position(Position {
-                        x: input_rect.x
-                            + ((self.input.visual_cursor()).max(scroll) - scroll) as u16
-                            + 1,
-                        y: input_rect.y + 1,
-                    });
-                }
-                Mode::Normal => {}
+            if self.mode == Mode::Input {
+                let offset = self.input.visual_cursor().max(scroll) - scroll;
+                f.set_cursor_position(Position {
+                    x: input_rect
+                        .x
+                        .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX))
+                        .saturating_add(1),
+                    y: input_rect.y.saturating_add(1),
+                });
             }
 
             // -- THROBBER
             if self.is_scanning {
                 let throbber = self.make_spinner();
-                let throbber_rect = Rect::new(input_rect.x + 1, input_rect.y, 12, 1);
+                let throbber_rect = Rect::new(input_rect.x.saturating_add(1), input_rect.y, 12, 1);
                 f.render_widget(throbber, throbber_rect);
             }
         }
@@ -1200,6 +777,19 @@ mod tests {
             hostname: String::new(),
             vendor: String::new(),
         }
+    }
+
+    fn host(ip: &str, mac: &str, hostname: &str, vendor: &str) -> DiscoveryEvent {
+        DiscoveryEvent::Host(HostEntry {
+            ip: ip.to_string(),
+            mac: mac.to_string(),
+            hostname: hostname.to_string(),
+            vendor: vendor.to_string(),
+        })
+    }
+
+    fn ips(d: &Discovery) -> Vec<&str> {
+        d.scanned_ips.iter().map(|r| r.ip.as_str()).collect()
     }
 
     #[test]
@@ -1245,45 +835,130 @@ mod tests {
     }
 
     #[test]
-    fn v6_scan_mode_enumerates_only_small_prefixes() {
-        // /120 and longer: at most 256 hosts -> enumerated
+    fn oversized_v4_ranges_are_refused_v6_accepted() {
+        assert!(oversized_cidr_error("10.0.0.0/8".parse().unwrap()).is_some());
+        assert!(oversized_cidr_error("10.0.0.0/16".parse().unwrap()).is_none());
+        assert!(oversized_cidr_error("2001:db8::/32".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn upsert_sorts_v4_before_v6() {
+        let mut rows = Vec::new();
+        for ip in ["2001:db8::1", "192.168.1.5", "10.0.0.2", "fe80::1"] {
+            assert!(upsert_row(&mut rows, row(ip)));
+        }
+        let sorted: Vec<&str> = rows.iter().map(|i| i.ip.as_str()).collect();
         assert_eq!(
-            v6_scan_mode(&"2001:db8::/128".parse().unwrap()),
-            V6ScanMode::Enumerated
-        );
-        // exactly 256 hosts — still enumerated
-        assert_eq!(
-            v6_scan_mode(&"2001:db8::/120".parse().unwrap()),
-            V6ScanMode::Enumerated
-        );
-        // /119 and shorter -> neighbor discovery (incl. ::/0)
-        assert_eq!(
-            v6_scan_mode(&"2001:db8::/119".parse().unwrap()),
-            V6ScanMode::NeighborDiscovery
-        );
-        assert_eq!(
-            v6_scan_mode(&"2001:db8::/64".parse().unwrap()),
-            V6ScanMode::NeighborDiscovery
-        );
-        assert_eq!(
-            v6_scan_mode(&"::/0".parse().unwrap()),
-            V6ScanMode::NeighborDiscovery
+            sorted,
+            ["10.0.0.2", "192.168.1.5", "2001:db8::1", "fe80::1"]
         );
     }
 
     #[test]
-    fn scanned_ips_sort_v4_before_v6() {
-        let mut ips = vec![
-            row("2001:db8::1"),
-            row("192.168.1.5"),
-            row("10.0.0.2"),
-            row("fe80::1"),
-        ];
-        sort_scanned_ips(&mut ips);
-        let sorted: Vec<&str> = ips.iter().map(|i| i.ip.as_str()).collect();
+    fn host_events_upsert_by_ip_and_forward_to_ports() {
+        let mut d = Discovery::new();
+        let id = d.scan_id;
+        for event in [
+            host("10.0.0.9", "", "", ""),
+            host("10.0.0.2", "", "", ""),
+            host("10.0.0.10", "", "", ""),
+        ] {
+            d.apply_update(id, event.into());
+        }
+        // numeric order, not string order
+        assert_eq!(ips(&d), ["10.0.0.2", "10.0.0.9", "10.0.0.10"]);
+
+        // a later event carries the full entry and replaces the row
+        let forwarded = d.apply_update(id, host("10.0.0.9", "aa:bb", "nas", "Acme").into());
+        let expected = ScannedIp {
+            ip: "10.0.0.9".into(),
+            mac: "aa:bb".into(),
+            hostname: "nas".into(),
+            vendor: "Acme".into(),
+        };
+        assert_eq!(forwarded, Some(Action::DiscoveredHost(expected.clone())));
+        assert_eq!(d.scanned_ips.len(), 3);
+        assert_eq!(d.scanned_ips[1], expected);
+    }
+
+    #[test]
+    fn stale_generation_updates_are_dropped() {
+        let mut d = Discovery::new();
+        let old = d.scan_id;
+        d.is_scanning = true;
+        d.cancel_scan();
+        assert_ne!(d.scan_id, old);
         assert_eq!(
-            sorted,
-            ["10.0.0.2", "192.168.1.5", "2001:db8::1", "fe80::1"]
+            d.apply_update(old, host("10.0.0.1", "", "", "").into()),
+            None
+        );
+        d.apply_update(old, DiscoveryUpdate::Progress { done: 5, total: 9 });
+        d.apply_update(old, DiscoveryUpdate::Finished(Some("boom".into())));
+        assert!(d.scanned_ips.is_empty());
+        assert_eq!(d.progress, (0, 0));
+        assert_eq!(d.scan_error, None);
+    }
+
+    #[test]
+    fn progress_settling_and_finish_drive_scan_state() {
+        let mut d = Discovery::new();
+        let id = d.scan_id;
+        d.is_scanning = true;
+        d.apply_update(id, DiscoveryEvent::Progress { done: 3, total: 8 }.into());
+        assert_eq!(d.progress, (3, 8));
+        d.apply_update(id, DiscoveryEvent::Settling.into());
+        assert_eq!(d.scan_status, Some(SETTLING_STATUS));
+        d.apply_update(id, DiscoveryUpdate::Finished(None));
+        assert!(!d.is_scanning);
+        assert_eq!(d.scan_status, None);
+        assert_eq!(d.scan_error, None);
+
+        // a failed scan surfaces its message inline
+        d.is_scanning = true;
+        d.apply_update(id, DiscoveryUpdate::Finished(Some("nope".into())));
+        assert!(!d.is_scanning);
+        assert_eq!(d.scan_error.as_deref(), Some("nope"));
+    }
+
+    #[test]
+    fn root_required_abort_keeps_shared_wording() {
+        let err: color_eyre::eyre::Report =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "x").into();
+        assert_eq!(scan_error_message(&err), RAW_ICMPV6_ROOT_REQUIRED);
+        let other = color_eyre::eyre::eyre!("no ARP on lo");
+        assert_eq!(scan_error_message(&other), "Scan failed: no ARP on lo");
+    }
+
+    #[test]
+    fn range_interface_fallback_matches_covering_interface() {
+        let lo = pnet::datalink::interfaces()
+            .into_iter()
+            .filter(|i| i.is_loopback())
+            .collect::<Vec<_>>();
+        if lo.is_empty() {
+            return;
+        }
+        let found = interface_for_range(&lo, "127.0.0.0/30".parse().unwrap());
+        assert!(found.is_some_and(|i| i.is_loopback()));
+        assert!(interface_for_range(&lo, "203.0.113.0/24".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn method_cycles_through_all_four() {
+        let mut m = DiscoveryMethod::Auto;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            m = next_method(m);
+            seen.push(m);
+        }
+        assert_eq!(
+            seen,
+            [
+                DiscoveryMethod::Arp,
+                DiscoveryMethod::Icmp,
+                DiscoveryMethod::Both,
+                DiscoveryMethod::Auto
+            ]
         );
     }
 }

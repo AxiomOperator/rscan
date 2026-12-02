@@ -4,14 +4,14 @@ use ratatui::style::Stylize;
 
 use ratatui::{prelude::*, widgets::*};
 use std::net::IpAddr;
-use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::Component;
-use super::discovery::{Discovery, next_index, previous_index};
+use super::discovery::{Discovery, ScannedIp, next_index, previous_index};
 use crate::enums::COMMON_PORTS;
 use crate::scan_core::ports::{
-    DEFAULT_DETECT_TIMEOUT, POOL_SIZE, PortService, detect_services, scan_tcp_ports, service_name,
+    DEFAULT_DETECT_TIMEOUT, PortScanOptions, PortService, ScanTechnique, all_ports,
+    detect_services, is_permission_denied, scan_ports, service_name,
 };
 use crate::{
     action::Action,
@@ -32,6 +32,51 @@ pub struct ScannedIpPorts {
     pub services: Vec<PortService>,
     /// Service detection is running for this host.
     detecting: bool,
+    /// Note about the last scan (e.g. SYN fell back to connect).
+    note: Option<String>,
+}
+
+/// Result of a spawned port-scan task, kept off the global `Action` enum
+/// and drained on every `update`.
+enum ScanMsg {
+    /// Service detection results for the host with this IP.
+    Services(String, Vec<PortService>),
+    /// Note for the host with this IP (technique fallback, scan error).
+    Note(String, String),
+}
+
+/// Scan `ports` on `ip` with `technique`. A SYN scan without raw-socket
+/// privileges falls back to a connect scan; the returned note says so.
+async fn run_port_scan(
+    ip: IpAddr,
+    ports: &[u16],
+    technique: ScanTechnique,
+) -> (Vec<u16>, Option<String>) {
+    let options = PortScanOptions {
+        technique,
+        ..Default::default()
+    };
+    match scan_ports(ip, None, ports, &options, None).await {
+        Ok(open) => (open, None),
+        Err(e) if technique == ScanTechnique::Syn && is_permission_denied(&e) => {
+            let connect = PortScanOptions::default();
+            let open = scan_ports(ip, None, ports, &connect, None)
+                .await
+                .unwrap_or_default();
+            (
+                open,
+                Some("SYN scan needs root/CAP_NET_RAW, used connect".to_string()),
+            )
+        }
+        Err(e) => (Vec::new(), Some(format!("scan failed: {e}"))),
+    }
+}
+
+fn technique_name(technique: ScanTechnique) -> &'static str {
+    match technique {
+        ScanTechnique::Connect => "connect",
+        ScanTechnique::Syn => "syn",
+    }
 }
 
 pub struct Ports {
@@ -41,10 +86,13 @@ pub struct Ports {
     list_state: ListState,
     scrollbar_state: ScrollbarState,
     spinner_index: usize,
-    /// Service detection results `(ip, services)` from spawned tasks; kept
-    /// off the global `Action` enum and drained on every `update`.
-    services_tx: UnboundedSender<(String, Vec<PortService>)>,
-    services_rx: UnboundedReceiver<(String, Vec<PortService>)>,
+    /// How ports are probed (`t` toggles connect/SYN).
+    technique: ScanTechnique,
+    /// Scan all 65535 ports instead of the common list (`a` toggles).
+    all_ports: bool,
+    /// Results of spawned scan tasks (see [`ScanMsg`]).
+    msg_tx: UnboundedSender<ScanMsg>,
+    msg_rx: UnboundedReceiver<ScanMsg>,
 }
 
 impl Default for Ports {
@@ -55,7 +103,7 @@ impl Default for Ports {
 
 impl Ports {
     pub fn new() -> Self {
-        let (services_tx, services_rx) = unbounded_channel();
+        let (msg_tx, msg_rx) = unbounded_channel();
         Self {
             active_tab: TabsEnum::Discovery,
             action_tx: None,
@@ -67,8 +115,10 @@ impl Ports {
             },
             scrollbar_state: ScrollbarState::new(0),
             spinner_index: 0,
-            services_tx,
-            services_rx,
+            technique: ScanTechnique::default(),
+            all_ports: false,
+            msg_tx,
+            msg_rx,
         }
     }
 
@@ -76,33 +126,26 @@ impl Ports {
         &self.ip_ports
     }
 
-    fn process_ip(&mut self, ip: &str) {
-        // The IP is added immediately with empty hostname; the async task
-        // will fill in the hostname via HostnameUpdate action. The
-        // resolver runs blocking syscalls on a dedicated thread internally.
-        if let (Some(tx), Ok(hip)) = (self.action_tx.clone(), ip.parse::<IpAddr>()) {
-            let ip_clone = ip.to_string();
-            tokio::spawn(async move {
-                if let Some(hostname) = crate::scan_core::discovery::resolve_hostname(hip).await {
-                    let _ = tx.send(Action::HostnameUpdate(ip_clone, hostname));
-                }
-            });
+    /// Add a host found by discovery (upsert by IP; the hostname is
+    /// filled as discovery resolves it).
+    fn upsert_host(&mut self, host: &ScannedIp) {
+        if let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == host.ip) {
+            if !host.hostname.is_empty() {
+                entry.hostname = host.hostname.clone();
+            }
+            return;
         }
-
-        if !self.ip_ports.iter().any(|item| item.ip == ip) {
-            self.ip_ports.push(ScannedIpPorts {
-                ip: ip.to_string(),
-                hostname: String::new(),
-                state: PortsScanState::Waiting,
-                ports: Vec::new(),
-                services: Vec::new(),
-                detecting: false,
-            });
-
-            self.ip_ports
-                .sort_by_key(|item| item.ip.parse::<IpAddr>().ok());
-        }
-
+        self.ip_ports.push(ScannedIpPorts {
+            ip: host.ip.clone(),
+            hostname: host.hostname.clone(),
+            state: PortsScanState::Waiting,
+            ports: Vec::new(),
+            services: Vec::new(),
+            detecting: false,
+            note: None,
+        });
+        self.ip_ports
+            .sort_by_key(|item| item.ip.parse::<IpAddr>().ok());
         self.set_scrollbar_height();
     }
 
@@ -129,17 +172,26 @@ impl Ports {
 
         entry.state = PortsScanState::Scanning;
         entry.services.clear();
+        entry.ports.clear();
         entry.detecting = false;
+        entry.note = None;
 
         // -- results are keyed by IP, not list index: the list is re-sorted
         // whenever discovery adds hosts while the scan runs
         let ip_key = entry.ip.clone();
-        let ports = COMMON_PORTS.to_vec();
-        let services_tx = self.services_tx.clone();
+        let ports = if self.all_ports {
+            all_ports()
+        } else {
+            COMMON_PORTS.to_vec()
+        };
+        let technique = self.technique;
+        let msg_tx = self.msg_tx.clone();
 
         tokio::spawn(async move {
-            let open_ports =
-                scan_tcp_ports(ip, &ports, POOL_SIZE, Duration::from_secs(2), None).await;
+            let (open_ports, note) = run_port_scan(ip, &ports, technique).await;
+            if let Some(note) = note {
+                let _ = msg_tx.send(ScanMsg::Note(ip_key.clone(), note));
+            }
             for port in &open_ports {
                 let _ = tx.send(Action::PortScan(ip_key.clone(), *port));
             }
@@ -147,7 +199,7 @@ impl Ports {
             // -- then identify what runs on the open ports
             if !open_ports.is_empty() {
                 let services = detect_services(ip, None, &open_ports, DEFAULT_DETECT_TIMEOUT).await;
-                let _ = services_tx.send((ip_key, services));
+                let _ = msg_tx.send(ScanMsg::Services(ip_key, services));
             }
         });
     }
@@ -166,12 +218,22 @@ impl Ports {
         }
     }
 
-    /// Apply finished service detections (keyed by IP, like port results).
-    fn drain_services(&mut self) {
-        while let Ok((ip, services)) = self.services_rx.try_recv() {
-            if let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == ip) {
-                entry.services = services;
-                entry.detecting = false;
+    /// Apply finished service detections and scan notes (keyed by IP,
+    /// like port results).
+    fn drain_messages(&mut self) {
+        while let Ok(msg) = self.msg_rx.try_recv() {
+            match msg {
+                ScanMsg::Services(ip, services) => {
+                    if let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == ip) {
+                        entry.services = services;
+                        entry.detecting = false;
+                    }
+                }
+                ScanMsg::Note(ip, note) => {
+                    if let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == ip) {
+                        entry.note = Some(note);
+                    }
+                }
             }
         }
     }
@@ -259,6 +321,9 @@ impl Ports {
                 }
             }
             lines.push(Line::from(ports_spans.clone()));
+            if let Some(note) = &ip.note {
+                lines.push(Line::from(vec!["NOTE:  ".yellow(), note.clone().red()]));
+            }
             lines.extend(self.service_lines(ip, (rect.width as usize).saturating_sub(6)));
 
             let t = Text::from(lines);
@@ -280,7 +345,37 @@ impl Ports {
                         ])
                         .right_aligned(),
                     )
-                    .title_top(Line::from("|Ports|").yellow().right_aligned())
+                    .title_top(
+                        Line::from(format!(
+                            "|Ports: {} · {}|",
+                            technique_name(self.technique),
+                            if self.all_ports { "all" } else { "common" }
+                        ))
+                        .yellow()
+                        .right_aligned(),
+                    )
+                    .title_bottom(
+                        Line::from(vec![
+                            Span::styled("|", Style::default().fg(Color::Yellow)),
+                            Span::styled(
+                                "t",
+                                Style::default().add_modifier(Modifier::BOLD).fg(Color::Red),
+                            ),
+                            Span::styled(
+                                format!("echnique: {}|", technique_name(self.technique)),
+                                Style::default().fg(Color::Yellow),
+                            ),
+                            Span::styled(
+                                "a",
+                                Style::default().add_modifier(Modifier::BOLD).fg(Color::Red),
+                            ),
+                            Span::styled(
+                                format!("ll ports: {}|", if self.all_ports { "on" } else { "off" }),
+                                Style::default().fg(Color::Yellow),
+                            ),
+                        ])
+                        .left_aligned(),
+                    )
                     .title_bottom(
                         Line::from(vec![
                             Span::styled("|", Style::default().fg(Color::Yellow)),
@@ -320,7 +415,7 @@ impl Component for Ports {
     }
 
     fn update(&mut self, action: Action) -> Result<Option<Action>> {
-        self.drain_services();
+        self.drain_messages();
 
         if let Action::Tick = action {
             self.spinner_index = (self.spinner_index + 1) % SPINNER_SYMBOLS.len();
@@ -346,6 +441,16 @@ impl Component for Ports {
             if let Action::ScanCidr = action {
                 self.scan_selected();
             }
+            // -- technique / port set apply to the next scan
+            if let Action::TogglePortTechnique = action {
+                self.technique = match self.technique {
+                    ScanTechnique::Connect => ScanTechnique::Syn,
+                    ScanTechnique::Syn => ScanTechnique::Connect,
+                };
+            }
+            if let Action::TogglePortRange = action {
+                self.all_ports = !self.all_ports;
+            }
         }
 
         if let Action::PortScan(ref ip, port) = action {
@@ -360,16 +465,9 @@ impl Component for Ports {
             n.detecting = !n.ports.is_empty() && n.services.is_empty();
         }
 
-        // -- PING IP
-        if let Action::PingIp(_, ref ip) = action {
-            self.process_ip(ip);
-        }
-
-        // -- hostname update from async DNS lookup
-        if let Action::HostnameUpdate(ref ip, ref host) = action
-            && let Some(n) = self.ip_ports.iter_mut().find(|item| item.ip == *ip)
-        {
-            n.hostname = host.clone();
+        // -- host found (or hostname resolved) by discovery
+        if let Action::DiscoveredHost(ref host) = action {
+            self.upsert_host(host);
         }
 
         Ok(None)
@@ -403,5 +501,73 @@ impl Component for Ports {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(ip: &str, hostname: &str) -> ScannedIp {
+        ScannedIp {
+            ip: ip.to_string(),
+            mac: String::new(),
+            hostname: hostname.to_string(),
+            vendor: String::new(),
+        }
+    }
+
+    #[test]
+    fn discovered_hosts_upsert_sorted_and_fill_hostname() {
+        let mut p = Ports::new();
+        for h in [
+            host("10.0.0.10", ""),
+            host("10.0.0.2", ""),
+            host("fe80::1", ""),
+        ] {
+            p.update(Action::DiscoveredHost(h)).unwrap();
+        }
+        p.update(Action::DiscoveredHost(host("10.0.0.10", "nas")))
+            .unwrap();
+        // an empty hostname in a later update never clears a known one
+        p.update(Action::DiscoveredHost(host("10.0.0.10", "")))
+            .unwrap();
+        let rows: Vec<(&str, &str)> = p
+            .ip_ports
+            .iter()
+            .map(|r| (r.ip.as_str(), r.hostname.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [("10.0.0.2", ""), ("10.0.0.10", "nas"), ("fe80::1", "")]
+        );
+    }
+
+    #[test]
+    fn technique_and_range_toggle_only_on_ports_tab() {
+        let mut p = Ports::new();
+        p.update(Action::TogglePortTechnique).unwrap();
+        assert_eq!(p.technique, ScanTechnique::Connect);
+        p.update(Action::TabChange(TabsEnum::Ports)).unwrap();
+        p.update(Action::TogglePortTechnique).unwrap();
+        p.update(Action::TogglePortRange).unwrap();
+        assert_eq!(p.technique, ScanTechnique::Syn);
+        assert!(p.all_ports);
+        p.update(Action::TogglePortTechnique).unwrap();
+        assert_eq!(p.technique, ScanTechnique::Connect);
+    }
+
+    #[tokio::test]
+    async fn syn_without_privileges_falls_back_to_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (open, note) = run_port_scan(ip, &[port], ScanTechnique::Syn).await;
+        assert_eq!(open, vec![port]);
+        // rootless: the SYN scan is refused and connect is used instead;
+        // with privileges the SYN scan itself finds the port
+        if let Some(note) = note {
+            assert!(note.contains("used connect"), "{note}");
+        }
     }
 }

@@ -16,12 +16,11 @@ use pnet::packet::{
     tcp::TcpPacket,
     udp::UdpPacket,
 };
-use pnet::util::MacAddr;
 
 use ratatui::layout::Position;
 use ratatui::{prelude::*, widgets::*};
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -191,15 +190,6 @@ fn icmp6_type_label(icmp_type: Icmpv6Type) -> &'static str {
         Icmpv6Types::Redirect => " redirect ",
         _ => " unknown ",
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ArpPacketData {
-    pub sender_mac: MacAddr,
-    pub sender_ip: Ipv4Addr,
-    pub target_mac: MacAddr,
-    pub target_ip: Ipv4Addr,
-    pub operation: pnet::packet::arp::ArpOperation,
 }
 
 pub struct PacketDump {
@@ -549,14 +539,6 @@ impl PacketDump {
         let Some(header) = ArpPacket::new(ethernet.payload()) else {
             return Ok(());
         };
-        // -- discovery's ARP table is fed regardless of the capture filter
-        ctx.send(Action::ArpRecieve(ArpPacketData {
-            sender_mac: header.get_sender_hw_addr(),
-            sender_ip: header.get_sender_proto_addr(),
-            target_mac: header.get_target_hw_addr(),
-            target_ip: header.get_target_proto_addr(),
-            operation: header.get_operation(),
-        }))?;
         if !ctx.log {
             return Ok(());
         }
@@ -1817,13 +1799,16 @@ mod tests {
     }
 
     #[test]
-    fn filtered_arp_still_feeds_discovery() {
+    fn filtered_arp_is_not_logged() {
         use crate::capture::meta::test_packets as tp;
         let shared = CaptureShared::default();
         *shared.filter.lock().unwrap() = Some(Arc::new(Expr::parse("tcp").unwrap()));
-        let frame = tp::arp(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let frame = tp::arp(
+            std::net::Ipv4Addr::new(10, 0, 0, 1),
+            std::net::Ipv4Addr::new(10, 0, 0, 2),
+        );
         let actions = frame_actions(&shared, LinkType::Ethernet, &frame);
-        assert!(matches!(actions.as_slice(), [Action::ArpRecieve(_)]));
+        assert!(actions.is_empty());
         assert!(shared.ring.lock().unwrap().is_empty());
     }
 

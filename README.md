@@ -21,15 +21,40 @@
 - [x] Switching active Interface for scanning & packet-dumping
 - [x] WiFi networks scanning
 - [x] WiFi signals strength (with charts)
-- [x] (IPv4) Pinging CIDR with hostname, oui & mac address
-- [x] (IPv6) Pinging CIDR & neighbor discovery with hostname, oui & mac address
+- [x] (IPv4) Host discovery: ARP sweep on local subnets (finds hosts that ignore ping) + ICMP, with hostname (DNS + mDNS), vendor & MAC address
+- [x] (IPv6) Pinging CIDR & neighbor discovery with hostname (DNS + mDNS), vendor & MAC address
 - [x] (IPv4) Packetdump (TCP, UDP, ICMP, ARP)
 - [x] (IPv6) Packetdump (ICMP6, TCP, UDP)
+- [x] Decoding of DNS queries/answers, TLS SNI and HTTP requests in the packet log; learned host names in Traffic
+- [x] tcpdump-like capture filters and pcap export (opens in Wireshark)
 - [x] start/pause packetdump
-- [x] scanning open ports (TCP)
+- [x] scanning open ports (TCP connect or SYN), service names, banners, HTTP server & TLS certificate names
 - [x] packet logs filter
 - [x] export scanned ips, ports, packets into csv
 - [x] traffic counting + DNS records
+
+## Packet capture
+
+On the Packets tab:
+
+| Key | Action |
+|-----|--------|
+| `d` | start/pause the packet dump (paused frames are not kept) |
+| `i` | search the packet log (substring) |
+| `b` | edit the capture filter |
+| `w` | save the captured frames to `~/.netscanner/capture.<timestamp>.pcap` |
+| `e` | export everything (CSV files, plus the pcap when frames were captured) |
+
+The capture filter uses a tcpdump-like syntax, evaluated in userspace on every frame (it is not compiled to kernel BPF). It limits the packet log and the pcap buffer; traffic counting is unfiltered.
+
+```
+host 10.0.0.5            src host fe80::1         dst host 192.168.1.1
+net 192.168.1.0/24       port 53                  src port 443
+portrange 8000-8100      tcp | udp | icmp | icmp6 | arp | ip | ip6
+tcp port 443             not arp                  (udp port 53 or tcp port 53) and host 10.0.0.1
+```
+
+Operators: `not`/`!`, `and`/`&&`, `or`/`||` (precedence in that order) and parentheses. An empty filter captures everything. The pcap buffer keeps the last 10,000 frames (at most 50 MB).
 
 ## CLI usage
 

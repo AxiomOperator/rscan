@@ -1,10 +1,10 @@
 //! Headless host discovery (ARP sweep + ping sweep + reverse DNS/mDNS + OUI
 //! vendor).
 //!
-//! Extracted from `src/components/discovery.rs` (TUI-only). The TUI drives
-//! the primitives through its `Action` loop; the CLI uses the full
-//! [`scan_hosts`] orchestration, [`scan_hosts_with_events`] streams the same
-//! scan as [`DiscoveryEvent`]s. Both share the same implementations.
+//! Extracted from `src/components/discovery.rs` (TUI-only). The CLI uses
+//! the full [`scan_hosts`] orchestration; the TUI consumes
+//! [`scan_hosts_with_events`], which streams the same scan as
+//! [`DiscoveryEvent`]s. Both share the same implementations.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -497,7 +497,7 @@ pub fn read_ipv6_neighbor_cache(interface: &str) -> Vec<(Ipv6Addr, String)> {
 }
 
 // ---------------------------------------------------------------------------
-// Full headless orchestration (used by the CLI; the TUI migrates to it)
+// Full headless orchestration (used by the CLI and the TUI)
 // ---------------------------------------------------------------------------
 
 /// Default number of ICMP pings in flight during [`scan_hosts`].
