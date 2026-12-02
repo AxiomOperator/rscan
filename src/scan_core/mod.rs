@@ -10,6 +10,7 @@ pub mod interfaces;
 /// IPv6 MAC resolution — mirrors the v4 ARP machinery in `discovery.rs`.
 #[cfg(target_os = "linux")]
 pub mod ndp;
+pub mod oui;
 /// Linux-only: raw IPPROTO_ICMPV6 sockets; BSD/macOS drop these packets
 /// (no checksum fixup on raw v6 sends).
 #[cfg(target_os = "linux")]

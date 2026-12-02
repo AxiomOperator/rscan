@@ -1,18 +1,16 @@
-use std::{collections::HashMap, fmt, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf};
 
 use color_eyre::eyre::Result;
-use config::Value;
 use derive_deref::{Deref, DerefMut};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     style::{Color, Modifier, Style},
-    widgets::{BorderType, Borders},
+    widgets::BorderType,
 };
 use serde::{
-    Deserialize, Serialize,
-    de::{self, Deserializer, MapAccess, Visitor},
+    Deserialize,
+    de::{self, Deserializer},
 };
-use serde_json::Value as JsonValue;
 
 use crate::{action::Action, mode::Mode};
 
@@ -40,12 +38,13 @@ pub struct Config {
 
 impl Config {
     pub fn new() -> Result<Self, config::ConfigError> {
-        let default_config: Config = json5::from_str(CONFIG).unwrap();
+        let default_config: Config = json5::from_str(CONFIG)
+            .map_err(|e| config::ConfigError::Message(format!("built-in config: {e}")))?;
         let data_dir = crate::utils::get_data_dir();
         let config_dir = crate::utils::get_config_dir();
         let mut builder = config::Config::builder()
-            .set_default("_data_dir", data_dir.to_str().unwrap())?
-            .set_default("_config_dir", config_dir.to_str().unwrap())?;
+            .set_default("_data_dir", data_dir.to_string_lossy().into_owned())?
+            .set_default("_config_dir", config_dir.to_string_lossy().into_owned())?;
 
         let config_files = [
             ("config.json5", config::FileFormat::Json5),
@@ -54,19 +53,30 @@ impl Config {
             ("config.toml", config::FileFormat::Toml),
             ("config.ini", config::FileFormat::Ini),
         ];
-        let mut found_config = false;
-        for (file, format) in &config_files {
-            builder = builder.add_source(
-                config::File::from(config_dir.join(file))
-                    .format(*format)
-                    .required(false),
-            );
-            if config_dir.join(file).exists() {
-                found_config = true
+        // -- read as the invoking user: a setuid run must not let the caller
+        // point root at files they could not read themselves
+        let found: Vec<(String, config::FileFormat)> = crate::privs::as_invoking_user(|| {
+            let mut found = Vec::new();
+            for (file, format) in &config_files {
+                match std::fs::read_to_string(config_dir.join(file)) {
+                    Ok(text) => found.push((text, *format)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
+            Ok(found)
+        })
+        .map_err(|e| {
+            config::ConfigError::Message(format!(
+                "cannot read config in {}: {e}",
+                config_dir.display()
+            ))
+        })?;
+        if found.is_empty() {
+            log::info!("No configuration file found, using the built-in defaults");
         }
-        if !found_config {
-            log::error!("No configuration file found. Application may not behave as expected");
+        for (text, format) in found {
+            builder = builder.add_source(config::File::from_str(&text, format));
         }
 
         let mut cfg: Self = builder.build()?.try_deserialize()?;
@@ -84,7 +94,7 @@ impl Config {
             for (style_key, style) in default_styles.iter() {
                 user_styles
                     .entry(style_key.clone())
-                    .or_insert_with(|| style.clone());
+                    .or_insert_with(|| *style);
             }
         }
 
@@ -107,11 +117,15 @@ impl<'de> Deserialize<'de> for KeyBindings {
             .map(|(mode, inner_map)| {
                 let converted_inner_map = inner_map
                     .into_iter()
-                    .map(|(key_str, cmd)| (parse_key_sequence(&key_str).unwrap(), cmd))
-                    .collect();
-                (mode, converted_inner_map)
+                    .map(|(key_str, cmd)| {
+                        parse_key_sequence(&key_str)
+                            .map(|keys| (keys, cmd))
+                            .map_err(|e| de::Error::custom(format!("keybinding '{key_str}': {e}")))
+                    })
+                    .collect::<Result<_, D::Error>>()?;
+                Ok((mode, converted_inner_map))
             })
-            .collect();
+            .collect::<Result<_, D::Error>>()?;
 
         Ok(KeyBindings(keybindings))
     }
@@ -219,7 +233,7 @@ pub fn key_event_to_string(key_event: &KeyEvent) -> String {
             char = format!("f({c})");
             &char
         }
-        KeyCode::Char(c) if c == ' ' => "space",
+        KeyCode::Char(' ') => "space",
         KeyCode::Char(c) => {
             char = c.to_string();
             &char
@@ -267,8 +281,8 @@ pub fn parse_key_sequence(raw: &str) -> Result<Vec<KeyEvent>, String> {
     }
     let raw = if !raw.contains("><") {
         let raw = raw.strip_prefix('<').unwrap_or(raw);
-        let raw = raw.strip_prefix('>').unwrap_or(raw);
-        raw
+
+        raw.strip_prefix('>').unwrap_or(raw)
     } else {
         raw
     };
@@ -460,7 +474,7 @@ mod tests {
     #[test]
     fn test_parse_color_rgb() {
         let color = parse_color("rgb123");
-        let expected = 16 + 1 * 36 + 2 * 6 + 3;
+        let expected = 16 + 36 + 2 * 6 + 3;
         assert_eq!(color, Some(Color::Indexed(expected)));
     }
 

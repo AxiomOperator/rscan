@@ -55,8 +55,8 @@ pub fn print_hosts_table(hosts: &[HostEntry]) {
         return;
     }
     println!(
-        "{:<W_IP$} {:<W_MAC$} {:<W_HOSTNAME$} {}",
-        "IP", "MAC", "HOSTNAME", "VENDOR"
+        "{:<W_IP$} {:<W_MAC$} {:<W_HOSTNAME$} VENDOR",
+        "IP", "MAC", "HOSTNAME"
     );
     for h in hosts {
         println!(
@@ -74,8 +74,8 @@ pub fn print_wifi_table(networks: &[WifiEntry]) {
         return;
     }
     println!(
-        "{:<W_SSID$} {:<W_CHANNEL$} {:<W_MAC$} {}",
-        "SSID", "CH", "MAC", "SIGNAL (dBm)"
+        "{:<W_SSID$} {:<W_CHANNEL$} {:<W_MAC$} SIGNAL (dBm)",
+        "SSID", "CH", "MAC"
     );
     for w in networks {
         println!(
@@ -97,7 +97,7 @@ pub fn print_ports_table(entry: &PortEntry) {
         println!("No open TCP ports found.");
         return;
     }
-    println!("{:<W_PORTS$} {}", "PORT", "SERVICE");
+    println!("{:<W_PORTS$} SERVICE", "PORT");
     for port in &entry.ports {
         println!("{:<W_PORTS$} {}", port, service_name(*port));
     }
@@ -107,8 +107,8 @@ pub fn print_ports_table(entry: &PortEntry) {
 /// Human-readable table for interface listing.
 pub fn print_interfaces_table(interfaces: &[InterfaceEntry]) {
     println!(
-        "{:<W_NAME$} {:<W_IPV4$} {:<W_IPV6$} {:<W_MAC$} {}",
-        "NAME", "IPV4", "IPV6", "MAC", "STATE"
+        "{:<W_NAME$} {:<W_IPV4$} {:<W_IPV6$} {:<W_MAC$} STATE",
+        "NAME", "IPV4", "IPV6", "MAC"
     );
     for i in interfaces {
         let state = if i.is_active {

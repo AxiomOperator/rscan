@@ -1,32 +1,26 @@
 use color_eyre::eyre::Result;
-use color_eyre::owo_colors::OwoColorize;
 
 use ipnetwork::IpNetwork;
-use pnet::{
-    datalink::NetworkInterface,
-    packet::{
-        MutablePacket, Packet,
-        arp::{ArpHardwareTypes, ArpOperations, ArpPacket, MutableArpPacket},
-        ethernet::{EtherTypes, MutableEthernetPacket},
-    },
-};
 use ratatui::style::Stylize;
 
 use ratatui::{prelude::*, widgets::*};
+use std::collections::HashMap;
 use std::net::IpAddr;
-use tokio::sync::mpsc::{self, UnboundedSender};
-use tui_scrollview::{ScrollView, ScrollViewState};
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::Component;
 use crate::{
     action::Action,
-    config::DEFAULT_BORDER_STYLE,
     enums::{PacketTypeEnum, PacketsInfoTypesEnum, TabsEnum},
     layout::{HORIZONTAL_CONSTRAINTS, get_vertical_layout},
     tui::Frame,
     utils::bytes_convert,
     widgets::scroll_traffic::TrafficScroll,
 };
+
+/// Maximum number of tracked hosts; when full, the host with the least
+/// traffic is evicted to make room for a new one.
+const MAX_TRAFFIC_IPS: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct IPTraffic {
@@ -36,15 +30,27 @@ pub struct IPTraffic {
     pub hostname: String,
 }
 
+impl IPTraffic {
+    fn total(&self) -> f64 {
+        self.download + self.upload
+    }
+}
+
 pub struct Sniffer {
     active_tab: TabsEnum,
     action_tx: Option<UnboundedSender<Action>>,
-    list_state: ListState,
-    scrollbar_state: ScrollbarState,
+    /// Per-host traffic; sorted (descending by total) lazily before drawing.
     traffic_ips: Vec<IPTraffic>,
-    scrollview_state: ScrollViewState,
+    /// Index of each host in `traffic_ips`.
+    traffic_index: HashMap<IpAddr, usize>,
+    traffic_sorted: bool,
+    /// Vertical scroll offset (in lines) of the traffic list.
+    traffic_scroll: usize,
     udp_sum: f64,
     tcp_sum: f64,
+    /// Bytes received / sent by the active interface's own IPs.
+    total_download: f64,
+    total_upload: f64,
     active_inft_ips: Vec<IpNetwork>,
 }
 
@@ -59,70 +65,97 @@ impl Sniffer {
         Self {
             active_tab: TabsEnum::Discovery,
             action_tx: None,
-            list_state: {
-                let mut state = ListState::default();
-                state.select(Some(0));
-                state
-            },
-            scrollbar_state: ScrollbarState::new(0),
             traffic_ips: Vec::new(),
-            scrollview_state: ScrollViewState::new(),
+            traffic_index: HashMap::new(),
+            traffic_sorted: true,
+            traffic_scroll: 0,
             udp_sum: 0.0,
             tcp_sum: 0.0,
+            total_download: 0.0,
+            total_upload: 0.0,
             active_inft_ips: Vec::new(),
         }
     }
 
     fn scroll_down(&mut self) {
-        self.scrollview_state.scroll_down();
+        // -- clamped to the content height when rendering
+        self.traffic_scroll = self.traffic_scroll.saturating_add(1);
     }
 
     fn scroll_up(&mut self) {
-        self.scrollview_state.scroll_up();
+        self.traffic_scroll = self.traffic_scroll.saturating_sub(1);
     }
 
-    fn traffic_contains_ip(&self, ip: &IpAddr) -> bool {
-        self.traffic_ips
+    fn is_local_ip(&self, ip: &IpAddr) -> bool {
+        self.active_inft_ips.iter().any(|n| n.ip() == *ip)
+    }
+
+    /// Returns the traffic entry for `ip`, inserting it (and evicting the
+    /// smallest entry when the table is full) if it is not tracked yet.
+    fn traffic_entry(&mut self, ip: IpAddr) -> &mut IPTraffic {
+        let index = match self.traffic_index.get(&ip) {
+            Some(&index) => index,
+            None => {
+                if self.traffic_ips.len() >= MAX_TRAFFIC_IPS {
+                    self.evict_smallest();
+                }
+                // Avoid blocking DNS lookup here — set hostname to unknown initially.
+                // Doing blocking lookups per-packet would freeze the event loop.
+                self.traffic_ips.push(IPTraffic {
+                    ip,
+                    download: 0.0,
+                    upload: 0.0,
+                    hostname: String::from("unknown"),
+                });
+                let index = self.traffic_ips.len() - 1;
+                self.traffic_index.insert(ip, index);
+                index
+            }
+        };
+        &mut self.traffic_ips[index]
+    }
+
+    fn evict_smallest(&mut self) {
+        let smallest = self
+            .traffic_ips
             .iter()
-            .any(|traffic| traffic.ip == ip.clone())
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.total().total_cmp(&b.total()))
+            .map(|(index, _)| index);
+        if let Some(index) = smallest {
+            let removed = self.traffic_ips.swap_remove(index);
+            self.traffic_index.remove(&removed.ip);
+            if let Some(moved) = self.traffic_ips.get(index) {
+                self.traffic_index.insert(moved.ip, index);
+            }
+        }
+    }
+
+    /// Sorts hosts by total traffic (descending) if anything changed since the last sort.
+    fn sort_traffic(&mut self) {
+        if self.traffic_sorted {
+            return;
+        }
+        self.traffic_ips
+            .sort_by(|a, b| b.total().total_cmp(&a.total()));
+        for (index, t) in self.traffic_ips.iter().enumerate() {
+            self.traffic_index.insert(t.ip, index);
+        }
+        self.traffic_sorted = true;
     }
 
     fn count_traffic_packet(&mut self, source: IpAddr, destination: IpAddr, length: usize) {
-        // -- destination
-        if self.traffic_contains_ip(&destination) {
-            if let Some(ip_entry) = self.traffic_ips.iter_mut().find(|ie| ie.ip == destination) {
-                ip_entry.download += length as f64;
-            }
-        } else {
-            // Avoid blocking DNS lookup here — set hostname to unknown initially.
-            // Doing blocking lookups per-packet would freeze the event loop.
-            self.traffic_ips.push(IPTraffic {
-                ip: destination,
-                download: length as f64,
-                upload: 0.0,
-                hostname: String::from("unknown"),
-            });
-        }
+        let length = length as f64;
+        self.traffic_entry(destination).download += length;
+        self.traffic_entry(source).upload += length;
+        self.traffic_sorted = false;
 
-        // -- source
-        if self.traffic_contains_ip(&source) {
-            if let Some(ip_entry) = self.traffic_ips.iter_mut().find(|ie| ie.ip == source) {
-                ip_entry.upload += length as f64;
-            }
-        } else {
-            self.traffic_ips.push(IPTraffic {
-                ip: source,
-                download: 0.0,
-                upload: length as f64,
-                hostname: String::from("unknown"),
-            });
+        if self.is_local_ip(&destination) {
+            self.total_download += length;
         }
-
-        self.traffic_ips.sort_by(|a, b| {
-            let a_sum = a.download + a.upload;
-            let b_sum = b.download + b.upload;
-            b_sum.partial_cmp(&a_sum).unwrap()
-        });
+        if self.is_local_ip(&source) {
+            self.total_upload += length;
+        }
     }
 
     fn process_packet(&mut self, packet: PacketsInfoTypesEnum) {
@@ -161,7 +194,7 @@ impl Sniffer {
     }
 
     fn make_ips_block(&self) -> Block<'_> {
-        let ips_block = Block::default()
+        Block::default()
             .title_bottom(
                 Line::from(vec![
                     Span::styled("|", Style::default().fg(Color::Yellow)),
@@ -186,12 +219,11 @@ impl Sniffer {
             )
             .borders(Borders::ALL)
             .border_style(Color::Rgb(100, 100, 100))
-            .border_type(BorderType::Rounded);
-        ips_block
+            .border_type(BorderType::Rounded)
     }
 
     fn make_sum_block(&self) -> Block<'_> {
-        let ips_block = Block::default()
+        Block::default()
             .title_top(
                 Line::from(vec![Span::styled(
                     "|Summary|",
@@ -201,8 +233,7 @@ impl Sniffer {
             )
             .borders(Borders::ALL)
             .border_style(Color::Rgb(100, 100, 100))
-            .border_type(BorderType::Rounded);
-        ips_block
+            .border_type(BorderType::Rounded)
     }
 
     fn make_charts_block(&self) -> Block<'_> {
@@ -219,107 +250,55 @@ impl Sniffer {
             .border_type(BorderType::Rounded)
     }
 
-    fn render_summary(&mut self, f: &mut Frame<'_>, area: Rect) {
-        if !self.traffic_ips.is_empty() {
-            let total_download = Line::from(vec![
-                "Total download: ".into(),
-                bytes_convert(self.traffic_ips[0].download).green(),
-            ]);
-            f.render_widget(
-                total_download,
-                Rect {
-                    x: area.x + 2,
-                    y: area.y + 2,
-                    width: area.width,
-                    height: 1,
-                },
-            );
-
-            let total_upload = Line::from(vec![
-                "Total upload: ".into(),
-                bytes_convert(self.traffic_ips[0].upload).red(),
-            ]);
-            f.render_widget(
-                total_upload,
-                Rect {
-                    x: area.x + 2,
-                    y: area.y + 3,
-                    width: area.width,
-                    height: 1,
-                },
-            );
-
-            let a_intfs = &self.active_inft_ips;
-            let tu = self
-                .traffic_ips
-                .iter()
-                .filter(|item| {
-                    let t_ip = item.ip.to_string();
-                    for i_ip in a_intfs {
-                        if i_ip.ip().to_string() == t_ip {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .max_by_key(|t| t.upload as u64);
-
-            let mut tu_ip = String::from("");
-            let mut tu_name = String::from("");
-            if let Some(tu) = tu {
-                tu_ip = tu.ip.to_string();
-                tu_name = format!(" ({})", tu.hostname);
-            }
-            let top_uploader = Line::from(vec![
-                "Top uploader: ".into(),
-                tu_ip.blue(),
-                tu_name.magenta(),
-            ]);
-            f.render_widget(
-                top_uploader,
-                Rect {
-                    x: area.x + 2,
-                    y: area.y + 5,
-                    width: area.width,
-                    height: 1,
-                },
-            );
-
-            let td = self
-                .traffic_ips
-                .iter()
-                .filter(|item| {
-                    let t_ip = item.ip.to_string();
-                    for i_ip in a_intfs {
-                        if i_ip.ip().to_string() == t_ip {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .max_by_key(|t| t.download as u64);
-
-            let mut td_ip = String::from("");
-            let mut td_name = String::from("");
-            if let Some(td) = td {
-                td_ip = td.ip.to_string();
-                td_name = format!(" ({})", td.hostname);
-            }
-            let top_downloader = Line::from(vec![
-                "Top downloader: ".into(),
-                td_ip.blue(),
-                td_name.magenta(),
-            ]);
-            f.render_widget(
-                top_downloader,
-                Rect {
-                    x: area.x + 2,
-                    y: area.y + 6,
-                    width: area.width,
-                    height: 1,
-                },
-            );
+    fn render_summary(&self, f: &mut Frame<'_>, area: Rect) {
+        if self.traffic_ips.is_empty() {
+            return;
         }
+        let line_rect = |offset: u16| {
+            Rect {
+                x: area.x.saturating_add(2),
+                y: area.y.saturating_add(offset),
+                width: area.width.saturating_sub(2),
+                height: 1,
+            }
+            .intersection(area)
+        };
+
+        let total_download = Line::from(vec![
+            "Total download: ".into(),
+            bytes_convert(self.total_download).green(),
+        ]);
+        f.render_widget(total_download, line_rect(2));
+
+        let total_upload = Line::from(vec![
+            "Total upload: ".into(),
+            bytes_convert(self.total_upload).red(),
+        ]);
+        f.render_widget(total_upload, line_rect(3));
+
+        // -- top remote hosts (the active interface's own IPs are excluded)
+        let remote = || self.traffic_ips.iter().filter(|t| !self.is_local_ip(&t.ip));
+        let host_spans = |t: Option<&IPTraffic>| match t {
+            Some(t) => (t.ip.to_string(), format!(" ({})", t.hostname)),
+            None => (String::new(), String::new()),
+        };
+
+        let (tu_ip, tu_name) = host_spans(remote().max_by(|a, b| a.upload.total_cmp(&b.upload)));
+        let top_uploader = Line::from(vec![
+            "Top uploader: ".into(),
+            tu_ip.blue(),
+            tu_name.magenta(),
+        ]);
+        f.render_widget(top_uploader, line_rect(5));
+
+        let (td_ip, td_name) =
+            host_spans(remote().max_by(|a, b| a.download.total_cmp(&b.download)));
+        let top_downloader = Line::from(vec![
+            "Top downloader: ".into(),
+            td_ip.blue(),
+            td_name.magenta(),
+        ]);
+        f.render_widget(top_downloader, line_rect(6));
     }
 
     fn tab_changed(&mut self, tab: TabsEnum) -> Result<()> {
@@ -358,12 +337,8 @@ impl Component for Sniffer {
             self.active_inft_ips = interface.ips.clone();
         }
 
-        if let Action::PacketDump(time, packet, packet_type) = action {
-            match packet_type {
-                PacketTypeEnum::Tcp => self.process_packet(packet),
-                PacketTypeEnum::Udp => self.process_packet(packet),
-                _ => {}
-            }
+        if let Action::PacketDump(_, packet, PacketTypeEnum::Tcp | PacketTypeEnum::Udp) = action {
+            self.process_packet(packet);
         }
 
         Ok(None)
@@ -375,23 +350,22 @@ impl Component for Sniffer {
 
             // -- IPs block
             let mut ips_block_rect = layout.bottom;
-            ips_block_rect.y += 1;
-            ips_block_rect.height -= 1;
+            ips_block_rect.y = ips_block_rect.y.saturating_add(1);
+            ips_block_rect.height = ips_block_rect.height.saturating_sub(1);
             let ips_layout = Layout::horizontal(HORIZONTAL_CONSTRAINTS).split(ips_block_rect);
             let b = self.make_ips_block();
             f.render_widget(b, ips_layout[0]);
 
             // -- scrollview
-            let ips_rect = Rect {
-                x: ips_layout[0].x + 1,
-                y: ips_layout[0].y + 1,
-                width: ips_layout[0].width - 2,
-                height: ips_layout[0].height - 2,
-            };
+            let ips_rect = ips_layout[0].inner(Margin {
+                vertical: 1,
+                horizontal: 1,
+            });
+            self.sort_traffic();
             let ips_scroll = TrafficScroll {
-                traffic_ips: self.traffic_ips.clone(),
+                traffic_ips: &self.traffic_ips,
             };
-            f.render_stateful_widget(ips_scroll, ips_rect, &mut self.scrollview_state);
+            f.render_stateful_widget(ips_scroll, ips_rect, &mut self.traffic_scroll);
 
             // -- summary
             let sum_layout =
@@ -408,10 +382,10 @@ impl Component for Sniffer {
 
             let charts = self.make_charts();
             let charts_rect = Rect {
-                x: sum_layout[1].x + 2,
-                y: sum_layout[1].y + 2,
-                width: sum_layout[1].width - 5,
-                height: sum_layout[1].height - 3,
+                x: sum_layout[1].x.saturating_add(2),
+                y: sum_layout[1].y.saturating_add(2),
+                width: sum_layout[1].width.saturating_sub(5),
+                height: sum_layout[1].height.saturating_sub(3),
             };
             f.render_widget(charts, charts_rect);
         }
@@ -470,5 +444,32 @@ mod tests {
             .expect("v6 destination ip should be tracked");
         assert_eq!(dst_entry.download, 100.0);
         assert_eq!(dst_entry.upload, 50.0);
+    }
+
+    #[test]
+    fn traffic_table_is_capped_and_sorted_on_demand() {
+        let mut sniffer = Sniffer::new();
+        let local = IpAddr::from([10, 0, 0, 1]);
+        sniffer.active_inft_ips = vec!["10.0.0.1/24".parse().unwrap()];
+        for i in 0..(MAX_TRAFFIC_IPS as u32 + 100) {
+            let remote = IpAddr::from((0x0b00_0000 + i).to_be_bytes());
+            sniffer.count_traffic_packet(remote, local, 10);
+        }
+        sniffer.count_traffic_packet(local, IpAddr::from([8, 8, 8, 8]), 5);
+        assert!(sniffer.traffic_ips.len() <= MAX_TRAFFIC_IPS);
+        assert_eq!(sniffer.traffic_ips.len(), sniffer.traffic_index.len());
+        for (index, t) in sniffer.traffic_ips.iter().enumerate() {
+            assert_eq!(sniffer.traffic_index[&t.ip], index);
+        }
+        // -- totals count the local host's traffic, regardless of eviction
+        assert_eq!(
+            sniffer.total_download,
+            10.0 * (MAX_TRAFFIC_IPS as f64 + 100.0)
+        );
+        assert_eq!(sniffer.total_upload, 5.0);
+
+        sniffer.sort_traffic();
+        assert_eq!(sniffer.traffic_ips[0].ip, local);
+        assert_eq!(sniffer.traffic_index[&local], 0);
     }
 }

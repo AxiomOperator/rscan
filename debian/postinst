@@ -1,0 +1,19 @@
+#!/bin/sh
+# Grant netscanner the network capabilities it needs (raw sockets, interface
+# and WiFi control) instead of installing it setuid root. Users can then run
+# it without sudo, and nothing in it ever runs as root on their behalf.
+set -e
+
+case "$1" in
+    configure)
+        if command -v setcap >/dev/null 2>&1; then
+            if ! setcap cap_net_raw,cap_net_admin+ep /usr/bin/netscanner; then
+                echo "netscanner: setcap failed (filesystem without extended attributes?); run netscanner with sudo" >&2
+            fi
+        else
+            echo "netscanner: setcap not found; run netscanner with sudo" >&2
+        fi
+        ;;
+esac
+
+exit 0

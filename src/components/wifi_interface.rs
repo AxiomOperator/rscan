@@ -1,8 +1,11 @@
 use color_eyre::eyre::Result;
-use pnet::datalink::{self, NetworkInterface};
+use pnet::datalink;
 use ratatui::{prelude::*, widgets::*};
 use std::collections::HashMap;
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -10,28 +13,74 @@ use super::Component;
 use crate::{
     action::Action,
     layout::{get_horizontal_layout, get_vertical_layout},
-    mode::Mode,
     tui::Frame,
 };
 
-#[derive(Debug, PartialEq)]
-struct WifiConn {
-    interface: String,
-    ifindex: u8,
-    mac: String,
+/// Fixed locations `iw` is looked up at. The binary may run setuid root,
+/// so `iw` is never resolved through the caller's `PATH`.
+const IW_PATHS: [&str; 4] = ["/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw", "/bin/iw"];
+/// Sanitized `PATH` for the `iw` child process.
+const SAFE_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WifiConn {
     ssid: String,
     channel: String,
-    txpower: String,
 }
 
-struct CommandError {
-    desc: String,
+/// First existing `iw` binary from [`IW_PATHS`].
+fn iw_path() -> Option<&'static str> {
+    IW_PATHS.into_iter().find(|path| Path::new(path).is_file())
+}
+
+/// Run `iw dev <interface> info` (blocking) and return its stdout when
+/// the command succeeded — it fails for non-wireless interfaces.
+fn iw_dev_info(intf_name: &str) -> Option<String> {
+    let output = Command::new(iw_path()?)
+        .arg("dev")
+        .arg(intf_name)
+        .arg("info")
+        .env_clear()
+        .env("PATH", SAFE_PATH)
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn parse_iw_command(output: &str) -> WifiConn {
+    let mut hash = HashMap::new();
+    for l in output.lines() {
+        let split = l.trim().split(" ").collect::<Vec<&str>>();
+        if split.len() > 1 {
+            hash.insert(split[0], split[1].trim());
+        }
+    }
+    WifiConn {
+        ssid: hash.get("ssid").unwrap_or(&"").to_string(),
+        channel: hash.get("channel").unwrap_or(&"").to_string(),
+    }
+}
+
+/// Blocking: query every interface with `iw`; the last wireless one
+/// found wins.
+fn query_connected_wifi() -> Option<WifiConn> {
+    datalink::interfaces()
+        .iter()
+        .rev()
+        .find_map(|i| iw_dev_info(&i.name))
+        .map(|output| parse_iw_command(&output))
 }
 
 pub struct WifiInterface {
     action_tx: Option<UnboundedSender<Action>>,
     last_update: Instant,
     wifi_info: Option<WifiConn>,
+    /// Set while a background `iw` query runs, so polls never overlap.
+    query_in_flight: Arc<AtomicBool>,
 }
 
 impl Default for WifiInterface {
@@ -46,6 +95,7 @@ impl WifiInterface {
             action_tx: None,
             last_update: Instant::now(),
             wifi_info: None,
+            query_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -60,95 +110,31 @@ impl WifiInterface {
         Ok(())
     }
 
-    fn iw_command(&mut self, intf_name: String) -> Result<Output, CommandError> {
-        let iw_output = Command::new("iw")
-            .arg("dev")
-            .arg(intf_name)
-            .arg("info")
-            .output()
-            .map_err(|e| CommandError {
-                desc: format!("command failed: {}", e),
-            })?;
-        if iw_output.status.success() {
-            Ok(iw_output)
-        } else {
-            Err(CommandError {
-                desc: "command failed".to_string(),
-            })
-        }
-    }
-
-    fn parse_iw_command(&mut self, output: String) -> WifiConn {
-        let lines = output.lines();
-        let mut hash = HashMap::new();
-        for l in lines {
-            let split = l.trim().split(" ").collect::<Vec<&str>>();
-            if split.len() > 1 {
-                hash.insert(split[0], split[1].trim());
-            }
-        }
-        WifiConn {
-            interface: hash
-                .get("Interface")
-                .unwrap_or(&"")
-                .parse::<String>()
-                .unwrap_or(String::from("")),
-            ssid: hash
-                .get("ssid")
-                .unwrap_or(&"")
-                .parse::<String>()
-                .unwrap_or(String::from("")),
-            ifindex: hash
-                .get("ifindex")
-                .unwrap_or(&"")
-                .parse::<u8>()
-                .unwrap_or(0),
-            mac: hash
-                .get("addr")
-                .unwrap_or(&"")
-                .parse::<String>()
-                .unwrap_or(String::from("")),
-            channel: hash
-                .get("channel")
-                .unwrap_or(&"")
-                .parse::<String>()
-                .unwrap_or(String::from("")),
-            txpower: hash
-                .get("txpower")
-                .unwrap_or(&"")
-                .parse::<String>()
-                .unwrap_or(String::from("")),
-        }
-    }
-
+    /// Spawn the (blocking) `iw` query off the render loop; the result
+    /// comes back as `Action::WifiInterfaceInfo`.
     fn get_connected_wifi_info(&mut self) {
-        let interfaces = datalink::interfaces();
-        for i in interfaces {
-            if let Ok(output) = self.iw_command(i.name) {
-                let o = String::from_utf8(output.stdout).unwrap_or(String::from(""));
-                self.wifi_info = Some(self.parse_iw_command(o));
-            }
+        let Some(tx) = self.action_tx.clone() else {
+            return;
+        };
+        if self.query_in_flight.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let in_flight = self.query_in_flight.clone();
+        tokio::task::spawn_blocking(move || {
+            let info = query_connected_wifi();
+            in_flight.store(false, Ordering::Release);
+            let _ = tx.send(Action::WifiInterfaceInfo(info));
+        });
     }
 
     fn make_list(&mut self) -> List<'_> {
         if let Some(wifi_info) = &self.wifi_info {
-            let interface = &wifi_info.interface;
-            let interface_label = "Interface:";
             let ssid = &wifi_info.ssid;
             let ssid_label = "SSID:";
-            let ifindex = &wifi_info.ifindex;
-            let ifindex_label = "Intf index:";
             let channel = &wifi_info.channel;
             let channel_label = "Channel:";
-            let txpower = &wifi_info.txpower;
-            let txpower_label = "TxPower:";
-            let mac = &wifi_info.mac;
-            let mac_label = "Mac addr:";
 
-            let mut items: Vec<ListItem> = Vec::new();
-
-            items.push(ListItem::new(vec![
+            let items = vec![ListItem::new(vec![
                 Line::from(vec![
                     Span::styled(
                         format!("{ssid_label:<12}"),
@@ -163,7 +149,7 @@ impl WifiInterface {
                     ),
                     Span::styled(format!("{channel:<12}"), Style::default().fg(Color::Green)),
                 ]),
-            ]));
+            ])];
 
             List::new(items).block(
                 Block::default()
@@ -195,6 +181,11 @@ impl Component for WifiInterface {
         if let Action::Tick = action {
             self.app_tick()?
         }
+        // -- result of the background `iw` query (a failed query keeps the
+        // last known info)
+        if let Action::WifiInterfaceInfo(Some(info)) = action {
+            self.wifi_info = Some(info);
+        }
         Ok(None)
     }
 
@@ -204,8 +195,8 @@ impl Component for WifiInterface {
 
         let rect = Rect::new(
             h_layout.right.x + 1,
-            (v_layout.top.y + v_layout.top.height) - 3,
-            h_layout.right.width - 2,
+            (v_layout.top.y + v_layout.top.height).saturating_sub(3),
+            h_layout.right.width.saturating_sub(2),
             4,
         );
 
@@ -213,5 +204,23 @@ impl Component for WifiInterface {
         f.render_widget(block, rect);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_iw_command_reads_ssid_and_channel() {
+        let output =
+            "Interface wlan0\n\tifindex 3\n\tssid MyNet\n\tchannel 36 (5180 MHz), width: 80 MHz\n";
+        assert_eq!(
+            parse_iw_command(output),
+            WifiConn {
+                ssid: "MyNet".to_string(),
+                channel: "36".to_string(),
+            }
+        );
     }
 }

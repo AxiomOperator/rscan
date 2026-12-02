@@ -2,14 +2,13 @@ use chrono::{DateTime, Local};
 use color_eyre::eyre::Result;
 use ratatui::crossterm::event::KeyEvent;
 use ratatui::prelude::Rect;
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::{
     action::Action,
     components::{
         Component,
-        discovery::{self, Discovery, ScannedIp},
+        discovery::{Discovery, ScannedIp},
         export::Export,
         interfaces::Interfaces,
         packetdump::PacketDump,
@@ -59,9 +58,17 @@ impl App {
         let mode = Mode::Normal;
         let (action_tx, action_rx) = mpsc::unbounded_channel();
 
+        for (name, rate) in [("tick rate", tick_rate), ("frame rate", frame_rate)] {
+            if !(rate.is_finite() && rate > 0.0) {
+                return Err(color_eyre::eyre::eyre!(
+                    "{name} must be a positive number, got {rate}"
+                ));
+            }
+        }
+
         Ok(Self {
-            tick_rate: 1.0,
-            frame_rate: 10.0,
+            tick_rate,
+            frame_rate,
             components: vec![
                 Box::new(title),
                 Box::new(interfaces),

@@ -1,11 +1,7 @@
 use crate::components::{discovery::ScannedIp, ports::ScannedIpPorts};
 use chrono::{DateTime, Local};
 use pnet::{
-    packet::{
-        arp::{ArpOperation, ArpOperations},
-        icmp::IcmpType,
-        icmpv6::Icmpv6Type,
-    },
+    packet::{arp::ArpOperation, icmp::IcmpType, icmpv6::Icmpv6Type},
     util::MacAddr,
 };
 use std::net::{IpAddr, Ipv4Addr};

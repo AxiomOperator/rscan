@@ -1,3 +1,13 @@
+netscanner (0.7.4-1) stable; urgency=high
+
+ * security: no longer installed setuid root; postinst grants cap_net_raw,cap_net_admin via setcap
+ * security: privileged runs reduce the environment to an allowlist and run iw/ip from system paths
+ * security: log, config and export files are accessed as the invoking user
+ * fix remote crash on short ICMP echo packets and other capture-path panics
+ * refuse IPv4 ranges over 65536 hosts; many TUI correctness and stability fixes
+
+ -- AxiomOperator <garrettpost2801@gmail.com>  Wed, 02 Dec 2026 08:37:59 -0600
+
 netscanner (0.6.41-1) stable; urgency=medium
 
  * fixed unsafe logging

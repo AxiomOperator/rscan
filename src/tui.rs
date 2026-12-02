@@ -1,7 +1,4 @@
-use std::{
-    ops::{Deref, DerefMut},
-    time::Duration,
-};
+use std::ops::{Deref, DerefMut};
 
 use color_eyre::eyre::Result;
 use crossterm::{
@@ -161,19 +158,13 @@ impl Tui {
         });
     }
 
+    /// Stop the event task without blocking: the cancellation token ends its
+    /// loop at the next select, and `abort` covers a task parked in a read.
+    /// (Sleep-polling here used to block an async worker thread.)
     pub fn stop(&self) -> Result<()> {
         self.cancel();
-        let mut counter = 0;
-        while !self.task.is_finished() {
-            std::thread::sleep(Duration::from_millis(1));
-            counter += 1;
-            if counter > 50 {
-                self.task.abort();
-            }
-            if counter > 100 {
-                log::error!("Failed to abort task in 100 milliseconds for unknown reason");
-                break;
-            }
+        if !self.task.is_finished() {
+            self.task.abort();
         }
         Ok(())
     }
@@ -244,6 +235,9 @@ impl DerefMut for Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
-        self.exit().unwrap();
+        // never panic in drop (it may run while unwinding): log instead
+        if let Err(e) = self.exit() {
+            log::error!("Unable to restore the terminal: {e:?}");
+        }
     }
 }

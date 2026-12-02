@@ -1,22 +1,17 @@
 use color_eyre::eyre::Result;
-use color_eyre::owo_colors::OwoColorize;
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::Stylize;
+use ratatui::{prelude::*, widgets::*};
 use ratatui::{
-    layout::Position,
     text::{Line, Span},
     widgets::Paragraph,
 };
-use ratatui::{prelude::*, widgets::*};
-use serde::{Deserialize, Serialize};
 use strum::{EnumCount, IntoEnumIterator};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{Component, Frame};
 use crate::{
     action::Action,
-    config::DEFAULT_BORDER_STYLE,
-    config::{Config, KeyBindings},
+    config::{Config, DEFAULT_BORDER_STYLE},
     enums::TabsEnum,
     layout::get_vertical_layout,
 };
@@ -76,9 +71,10 @@ impl Tabs {
 
     fn next_tab(&mut self) {
         self.tab_index = (self.tab_index + 1) % TabsEnum::COUNT;
-        if let Some(ref action_tx) = self.action_tx {
-            let tab_enum = TabsEnum::iter().nth(self.tab_index).unwrap();
-            action_tx.send(Action::TabChange(tab_enum)).unwrap();
+        if let Some(ref action_tx) = self.action_tx
+            && let Some(tab_enum) = TabsEnum::iter().nth(self.tab_index)
+        {
+            let _ = action_tx.send(Action::TabChange(tab_enum));
         }
     }
 }

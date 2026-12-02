@@ -1,34 +1,36 @@
 use std::cmp;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use cidr::{IpCidr, Ipv4Cidr};
 use color_eyre::eyre::{Result, eyre};
 use directories::ProjectDirs;
-use human_panic::metadata;
-use lazy_static::lazy_static;
 use tracing::error;
 use tracing_error::ErrorLayer;
 use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::components::sniff::IPTraffic;
 
-pub static GIT_COMMIT_HASH: &'static str = env!("_GIT_INFO");
+pub static GIT_COMMIT_HASH: &str = env!("_GIT_INFO");
 
-lazy_static! {
-    pub static ref PROJECT_NAME: String = env!("CARGO_CRATE_NAME").to_uppercase().to_string();
-    pub static ref DATA_FOLDER: Option<PathBuf> =
-        std::env::var(format!("{}_DATA", PROJECT_NAME.clone()))
-            .ok()
-            .map(PathBuf::from);
-    pub static ref CONFIG_FOLDER: Option<PathBuf> =
-        std::env::var(format!("{}_CONFIG", PROJECT_NAME.clone()))
-            .ok()
-            .map(PathBuf::from);
-    pub static ref LOG_ENV: String = format!("{}_LOGLEVEL", PROJECT_NAME.clone());
-    pub static ref LOG_FILE: String = format!("{}.log", env!("CARGO_PKG_NAME"));
-}
+pub static PROJECT_NAME: LazyLock<String> =
+    LazyLock::new(|| env!("CARGO_CRATE_NAME").to_uppercase());
+/// `NETSCANNER_DATA` override of the data (log) directory. Removed from the
+/// environment by [`crate::privs::sanitize_environment`] in setuid runs.
+pub static DATA_FOLDER: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    std::env::var(format!("{}_DATA", *PROJECT_NAME))
+        .ok()
+        .map(PathBuf::from)
+});
+/// `NETSCANNER_CONFIG` override of the config directory (see [`DATA_FOLDER`]).
+pub static CONFIG_FOLDER: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    std::env::var(format!("{}_CONFIG", *PROJECT_NAME))
+        .ok()
+        .map(PathBuf::from)
+});
+pub static LOG_ENV: LazyLock<String> = LazyLock::new(|| format!("{}_LOGLEVEL", *PROJECT_NAME));
+pub static LOG_FILE: LazyLock<String> = LazyLock::new(|| format!("{}.log", env!("CARGO_PKG_NAME")));
 
 fn project_directory() -> Option<ProjectDirs> {
     ProjectDirs::from("com", "kdheepak", env!("CARGO_PKG_NAME"))
@@ -63,6 +65,16 @@ pub fn cidr_size_hint(cidr: IpCidr) -> Option<u64> {
 /// `IpAddr` v4 before v6). Errors when the range holds more than
 /// [`MAX_CIDR_HOSTS`] hosts — never truncates.
 pub fn get_ips_from_cidr(cidr: IpCidr) -> Result<Vec<IpAddr>> {
+    check_cidr_cap(cidr)?;
+    let mut ips = Vec::new();
+    for ip in cidr.iter() {
+        ips.push(ip.address());
+    }
+    Ok(ips)
+}
+
+/// Error when `cidr` holds more than [`MAX_CIDR_HOSTS`] hosts.
+pub fn check_cidr_cap(cidr: IpCidr) -> Result<()> {
     if cidr_size_hint(cidr).is_none_or(|hosts| hosts > MAX_CIDR_HOSTS as u64) {
         // 2^16 == 65_536 == MAX_CIDR_HOSTS exactly; anything larger is over
         // the cap (cidr_size_hint returns None beyond u64, which is also
@@ -72,15 +84,7 @@ pub fn get_ips_from_cidr(cidr: IpCidr) -> Result<Vec<IpAddr>> {
             MAX_CIDR_HOSTS
         ));
     }
-    let mut ips = Vec::new();
-    for ip in cidr.iter() {
-        ips.push(ip.address());
-    }
-    Ok(ips)
-}
-
-pub fn count_ipv4_net_length(net_length: u32) -> u32 {
-    2u32.pow(32 - net_length)
+    Ok(())
 }
 
 pub fn count_traffic_total(traffic: &[IPTraffic]) -> (f64, f64) {
@@ -150,19 +154,19 @@ pub fn initialize_panic_handler() -> Result<()> {
         .into_hooks();
     eyre_hook.install()?;
     std::panic::set_hook(Box::new(move |panic_info| {
-        if let Ok(mut t) = crate::tui::Tui::new() {
-            if let Err(r) = t.exit() {
-                error!("Unable to exit Terminal: {:?}", r);
-            }
+        if let Ok(mut t) = crate::tui::Tui::new()
+            && let Err(r) = t.exit()
+        {
+            error!("Unable to exit Terminal: {:?}", r);
         }
 
         #[cfg(not(debug_assertions))]
         {
-            use human_panic::{Metadata, handle_dump, print_msg};
+            use human_panic::{handle_dump, metadata, print_msg};
             let meta = metadata!()
-                .authors("Chleba <chlebik@gmail.com>")
-                .homepage("https://github.com/Chleba/netscanner")
-                .support("https://github.com/Chleba/netscanner/issues");
+                .authors(env!("CARGO_PKG_AUTHORS"))
+                .homepage(env!("CARGO_PKG_REPOSITORY"))
+                .support(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"));
 
             let file_path = handle_dump(&meta, panic_info);
             // prints human-panic message
@@ -189,33 +193,45 @@ pub fn initialize_panic_handler() -> Result<()> {
 }
 
 pub fn get_data_dir() -> PathBuf {
-    let directory = if let Some(s) = DATA_FOLDER.clone() {
+    if let Some(s) = DATA_FOLDER.clone() {
         s
     } else if let Some(proj_dirs) = project_directory() {
         proj_dirs.data_local_dir().to_path_buf()
     } else {
         PathBuf::from(".").join(".data")
-    };
-    directory
+    }
 }
 
 pub fn get_config_dir() -> PathBuf {
-    let directory = if let Some(s) = CONFIG_FOLDER.clone() {
+    if let Some(s) = CONFIG_FOLDER.clone() {
         s
     } else if let Some(proj_dirs) = project_directory() {
         proj_dirs.config_local_dir().to_path_buf()
     } else {
         PathBuf::from(".").join(".config")
-    };
-    directory
+    }
 }
 
 pub fn initialize_logging() -> Result<()> {
     let directory = get_data_dir();
-    std::fs::create_dir_all(&directory)?;
-
     let log_path = directory.join(&*LOG_FILE);
-    let log_file = std::fs::File::create(log_path)?;
+
+    // -- created as the invoking user (a setuid run must not let the caller
+    // aim root at an arbitrary file); logging is optional, so a failure only
+    // disables the log file instead of aborting startup
+    let log_file: Box<dyn std::io::Write + Send> = match crate::privs::as_invoking_user(|| {
+        std::fs::create_dir_all(&directory)?;
+        crate::privs::write_options(false).open(&log_path)
+    }) {
+        Ok(file) => Box::new(file),
+        Err(e) => {
+            eprintln!(
+                "netscanner: logging disabled, cannot open {}: {e}",
+                log_path.display()
+            );
+            Box::new(std::io::sink())
+        }
+    };
 
     let env_filter_str = std::env::var("RUST_LOG")
         .or_else(|_| std::env::var(&*LOG_ENV))
@@ -228,7 +244,7 @@ pub fn initialize_logging() -> Result<()> {
     let file_subscriber = tracing_subscriber::fmt::layer()
         .with_file(true)
         .with_line_number(true)
-        .with_writer(log_file) // Now accepts the Mutex<File>
+        .with_writer(log_file)
         .with_target(false)
         .with_ansi(false)
         .with_filter(env_filter);

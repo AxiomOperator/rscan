@@ -1,15 +1,13 @@
 use chrono::{DateTime, Local};
 use color_eyre::eyre::Result;
-use color_eyre::owo_colors::OwoColorize;
-use ipnetwork::Ipv4Network;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use pnet::datalink::{Channel, ChannelType, NetworkInterface};
 use pnet::packet::icmpv6::{Icmpv6Type, Icmpv6Types};
 use pnet::packet::{
-    MutablePacket, Packet,
-    arp::{ArpHardwareTypes, ArpOperations, ArpPacket, MutableArpPacket},
-    ethernet::{EtherTypes, EthernetPacket, MutableEthernetPacket},
+    Packet,
+    arp::ArpPacket,
+    ethernet::{EtherTypes, EthernetPacket},
     icmp::{IcmpPacket, IcmpTypes, echo_reply, echo_request},
     icmpv6::Icmpv6Packet,
     ip::{IpNextHeaderProtocol, IpNextHeaderProtocols},
@@ -21,22 +19,17 @@ use pnet::packet::{
 use pnet::util::MacAddr;
 
 use ratatui::layout::Position;
-use ratatui::style::Stylize;
 use ratatui::{prelude::*, widgets::*};
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
-use tokio::{
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
-    task,
-};
+use tokio::sync::mpsc::UnboundedSender;
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
@@ -44,7 +37,6 @@ use super::{Component, Frame};
 use crate::{
     action::Action,
     config::DEFAULT_BORDER_STYLE,
-    config::{Config, KeyBindings},
     enums::{
         ARPPacketInfo, ICMP6PacketInfo, ICMPPacketInfo, PacketTypeEnum, PacketsInfoTypesEnum,
         TCPPacketInfo, TabsEnum, UDPPacketInfo,
@@ -56,6 +48,49 @@ use crate::{
 use strum::{EnumCount, IntoEnumIterator};
 
 static INPUT_SIZE: usize = 30;
+
+/// The app's action receiver was dropped (the app is shutting down).
+struct ReceiverGone;
+
+/// Result of forwarding a parsed packet to the app.
+type SendResult = Result<(), ReceiverGone>;
+
+fn send_action(tx: &UnboundedSender<Action>, action: Action) -> SendResult {
+    tx.send(action).map_err(|_| ReceiverGone)
+}
+
+/// Returns the offset of the IP header for interfaces that deliver layer-3
+/// packets without an Ethernet header, or `None` for regular Ethernet interfaces.
+fn l3_payload_offset(interface: &NetworkInterface) -> Option<usize> {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        if interface.is_up()
+            && !interface.is_broadcast()
+            && (interface.is_point_to_point() || interface.is_loopback())
+        {
+            // -- the pnet BPF loopback code adds a zero'd out Ethernet header;
+            // -- otherwise it is probably a TUN interface (no link header)
+            return Some(if interface.is_loopback() { 14 } else { 0 });
+        }
+        None
+    } else if interface.is_point_to_point() || (interface.mac.is_none() && !interface.is_loopback())
+    {
+        // -- point-to-point interfaces (wg, tun, ppp) carry raw IP packets
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// The preformatted log line of a packet entry (used for filtering).
+fn packet_raw_str(packet: &PacketsInfoTypesEnum) -> &str {
+    match packet {
+        PacketsInfoTypesEnum::Icmp(p) => &p.raw_str,
+        PacketsInfoTypesEnum::Icmp6(p) => &p.raw_str,
+        PacketsInfoTypesEnum::Arp(p) => &p.raw_str,
+        PacketsInfoTypesEnum::Udp(p) => &p.raw_str,
+        PacketsInfoTypesEnum::Tcp(p) => &p.raw_str,
+    }
+}
 
 /// Maps an ICMPv6 type to a human-readable label used in the packet dump table.
 /// Unrecognized type values render as " unknown " — this match is total, so any
@@ -90,9 +125,11 @@ pub struct PacketDump {
     active_tab: TabsEnum,
     action_tx: Option<UnboundedSender<Action>>,
     loop_thread: Option<JoinHandle<()>>,
-    should_quit: bool,
-    dump_paused: Arc<AtomicBool>,
+    dump_paused: bool,
+    /// Stop flag of the currently running capture thread.
     dump_stop: Arc<AtomicBool>,
+    /// Capture setup error reported by the capture thread, shown in the panel.
+    capture_error: Arc<Mutex<Option<String>>>,
     active_interface: Option<NetworkInterface>,
     table_state: TableState,
     scrollbar_state: ScrollbarState,
@@ -100,7 +137,6 @@ pub struct PacketDump {
     input: Input,
     mode: Mode,
     filter_str: String,
-    changed_interface: bool,
 
     arp_packets: MaxSizeVec<(DateTime<Local>, PacketsInfoTypesEnum)>,
     udp_packets: MaxSizeVec<(DateTime<Local>, PacketsInfoTypesEnum)>,
@@ -122,9 +158,9 @@ impl PacketDump {
             active_tab: TabsEnum::Discovery,
             action_tx: None,
             loop_thread: None,
-            should_quit: false,
-            dump_paused: Arc::new(AtomicBool::new(false)),
+            dump_paused: false,
             dump_stop: Arc::new(AtomicBool::new(false)),
+            capture_error: Arc::new(Mutex::new(None)),
             active_interface: None,
             table_state: {
                 let mut state = TableState::default();
@@ -136,7 +172,6 @@ impl PacketDump {
             input: Input::default().with_value(String::from("")),
             mode: Mode::Normal,
             filter_str: String::from(""),
-            changed_interface: false,
 
             arp_packets: MaxSizeVec::new(1000),
             udp_packets: MaxSizeVec::new(1000),
@@ -152,21 +187,24 @@ impl PacketDump {
         source: IpAddr,
         destination: IpAddr,
         packet: &[u8],
-        tx: UnboundedSender<Action>,
-    ) {
-        let udp = UdpPacket::new(packet);
-        if let Some(udp) = udp {
-            let raw_str = format!(
-                "[{}]: UDP Packet: {}:{} > {}:{}; length: {}",
-                interface_name,
-                source,
-                udp.get_source(),
-                destination,
-                udp.get_destination(),
-                udp.get_length()
-            );
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
+        let Some(udp) = UdpPacket::new(packet) else {
+            return Ok(());
+        };
+        let raw_str = format!(
+            "[{}]: UDP Packet: {}:{} > {}:{}; length: {}",
+            interface_name,
+            source,
+            udp.get_source(),
+            destination,
+            udp.get_destination(),
+            udp.get_length()
+        );
 
-            tx.send(Action::PacketDump(
+        send_action(
+            tx,
+            Action::PacketDump(
                 Local::now(),
                 PacketsInfoTypesEnum::Udp(UDPPacketInfo {
                     interface_name: interface_name.to_string(),
@@ -178,9 +216,8 @@ impl PacketDump {
                     raw_str,
                 }),
                 PacketTypeEnum::Udp,
-            ))
-            .unwrap();
-        }
+            ),
+        )
     }
 
     fn handle_icmp_packet(
@@ -188,68 +225,55 @@ impl PacketDump {
         source: IpAddr,
         destination: IpAddr,
         packet: &[u8],
-        tx: UnboundedSender<Action>,
-    ) {
-        let icmp_packet = IcmpPacket::new(packet);
-        if let Some(icmp_packet) = icmp_packet {
-            match icmp_packet.get_icmp_type() {
-                IcmpTypes::EchoReply => {
-                    let echo_reply_packet = echo_reply::EchoReplyPacket::new(packet).unwrap();
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
+        let Some(icmp_packet) = IcmpPacket::new(packet) else {
+            return Ok(());
+        };
+        // -- echo packets need 8 bytes; a shorter (malformed) one is skipped
+        let (icmp_type, label, seq, id) = match icmp_packet.get_icmp_type() {
+            IcmpTypes::EchoReply => match echo_reply::EchoReplyPacket::new(packet) {
+                Some(p) => (
+                    IcmpTypes::EchoReply,
+                    "reply",
+                    p.get_sequence_number(),
+                    p.get_identifier(),
+                ),
+                None => return Ok(()),
+            },
+            IcmpTypes::EchoRequest => match echo_request::EchoRequestPacket::new(packet) {
+                Some(p) => (
+                    IcmpTypes::EchoRequest,
+                    "request",
+                    p.get_sequence_number(),
+                    p.get_identifier(),
+                ),
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
 
-                    let raw_str = format!(
-                        "[{}]: ICMP echo reply {} -> {} (seq={:?}, id={:?})",
-                        interface_name,
-                        source,
-                        destination,
-                        echo_reply_packet.get_sequence_number(),
-                        echo_reply_packet.get_identifier()
-                    );
+        let raw_str = format!(
+            "[{}]: ICMP echo {} {} -> {} (seq={:?}, id={:?})",
+            interface_name, label, source, destination, seq, id
+        );
 
-                    tx.send(Action::PacketDump(
-                        Local::now(),
-                        PacketsInfoTypesEnum::Icmp(ICMPPacketInfo {
-                            interface_name: interface_name.to_string(),
-                            source,
-                            destination,
-                            seq: echo_reply_packet.get_sequence_number(),
-                            id: echo_reply_packet.get_identifier(),
-                            icmp_type: IcmpTypes::EchoReply,
-                            raw_str,
-                        }),
-                        PacketTypeEnum::Icmp,
-                    ))
-                    .unwrap();
-                }
-                IcmpTypes::EchoRequest => {
-                    let echo_request_packet = echo_request::EchoRequestPacket::new(packet).unwrap();
-
-                    let raw_str = format!(
-                        "[{}]: ICMP echo request {} -> {} (seq={:?}, id={:?})",
-                        interface_name,
-                        source,
-                        destination,
-                        echo_request_packet.get_sequence_number(),
-                        echo_request_packet.get_identifier()
-                    );
-
-                    tx.send(Action::PacketDump(
-                        Local::now(),
-                        PacketsInfoTypesEnum::Icmp(ICMPPacketInfo {
-                            interface_name: interface_name.to_string(),
-                            source,
-                            destination,
-                            seq: echo_request_packet.get_sequence_number(),
-                            id: echo_request_packet.get_identifier(),
-                            icmp_type: IcmpTypes::EchoRequest,
-                            raw_str,
-                        }),
-                        PacketTypeEnum::Icmp,
-                    ))
-                    .unwrap();
-                }
-                _ => {}
-            }
-        }
+        send_action(
+            tx,
+            Action::PacketDump(
+                Local::now(),
+                PacketsInfoTypesEnum::Icmp(ICMPPacketInfo {
+                    interface_name: interface_name.to_string(),
+                    source,
+                    destination,
+                    seq,
+                    id,
+                    icmp_type,
+                    raw_str,
+                }),
+                PacketTypeEnum::Icmp,
+            ),
+        )
     }
 
     fn handle_icmpv6_packet(
@@ -257,19 +281,22 @@ impl PacketDump {
         source: IpAddr,
         destination: IpAddr,
         packet: &[u8],
-        tx: UnboundedSender<Action>,
-    ) {
-        let icmpv6_packet = Icmpv6Packet::new(packet);
-        if let Some(icmpv6_packet) = icmpv6_packet {
-            let raw_str = format!(
-                "[{}]: ICMPv6 packet {} -> {} (type={:?})",
-                interface_name,
-                source,
-                destination,
-                icmpv6_packet.get_icmpv6_type()
-            );
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
+        let Some(icmpv6_packet) = Icmpv6Packet::new(packet) else {
+            return Ok(());
+        };
+        let raw_str = format!(
+            "[{}]: ICMPv6 packet {} -> {} (type={:?})",
+            interface_name,
+            source,
+            destination,
+            icmpv6_packet.get_icmpv6_type()
+        );
 
-            tx.send(Action::PacketDump(
+        send_action(
+            tx,
+            Action::PacketDump(
                 Local::now(),
                 PacketsInfoTypesEnum::Icmp6(ICMP6PacketInfo {
                     interface_name: interface_name.to_string(),
@@ -279,9 +306,8 @@ impl PacketDump {
                     raw_str,
                 }),
                 PacketTypeEnum::Icmp6,
-            ))
-            .unwrap();
-        }
+            ),
+        )
     }
 
     fn handle_tcp_packet(
@@ -289,21 +315,24 @@ impl PacketDump {
         source: IpAddr,
         destination: IpAddr,
         packet: &[u8],
-        tx: UnboundedSender<Action>,
-    ) {
-        let tcp = TcpPacket::new(packet);
-        if let Some(tcp) = tcp {
-            let raw_str = format!(
-                "[{}]: TCP Packet: {}:{} > {}:{}; length: {}",
-                interface_name,
-                source,
-                tcp.get_source(),
-                destination,
-                tcp.get_destination(),
-                packet.len()
-            );
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
+        let Some(tcp) = TcpPacket::new(packet) else {
+            return Ok(());
+        };
+        let raw_str = format!(
+            "[{}]: TCP Packet: {}:{} > {}:{}; length: {}",
+            interface_name,
+            source,
+            tcp.get_source(),
+            destination,
+            tcp.get_destination(),
+            packet.len()
+        );
 
-            tx.send(Action::PacketDump(
+        send_action(
+            tx,
+            Action::PacketDump(
                 Local::now(),
                 PacketsInfoTypesEnum::Tcp(TCPPacketInfo {
                     interface_name: interface_name.to_string(),
@@ -315,9 +344,8 @@ impl PacketDump {
                     raw_str,
                 }),
                 PacketTypeEnum::Tcp,
-            ))
-            .unwrap();
-        }
+            ),
+        )
     }
 
     fn handle_transport_protocol(
@@ -326,8 +354,8 @@ impl PacketDump {
         destination: IpAddr,
         protocol: IpNextHeaderProtocol,
         packet: &[u8],
-        tx: UnboundedSender<Action>,
-    ) {
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
         match protocol {
             IpNextHeaderProtocols::Udp => {
                 Self::handle_udp_packet(interface_name, source, destination, packet, tx)
@@ -341,75 +369,80 @@ impl PacketDump {
             IpNextHeaderProtocols::Icmpv6 => {
                 Self::handle_icmpv6_packet(interface_name, source, destination, packet, tx)
             }
-            _ => {}
+            _ => Ok(()),
         }
     }
 
     fn handle_ipv4_packet(
         interface_name: &str,
-        ethernet: &EthernetPacket,
-        tx: UnboundedSender<Action>,
-    ) {
-        let header = Ipv4Packet::new(ethernet.payload());
-        if let Some(header) = header {
-            Self::handle_transport_protocol(
-                interface_name,
-                IpAddr::V4(header.get_source()),
-                IpAddr::V4(header.get_destination()),
-                header.get_next_level_protocol(),
-                header.payload(),
-                tx,
-            );
-        }
+        packet: &[u8],
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
+        let Some(header) = Ipv4Packet::new(packet) else {
+            log::debug!("[{}]: Malformed IPv4 Packet", interface_name);
+            return Ok(());
+        };
+        Self::handle_transport_protocol(
+            interface_name,
+            IpAddr::V4(header.get_source()),
+            IpAddr::V4(header.get_destination()),
+            header.get_next_level_protocol(),
+            header.payload(),
+            tx,
+        )
     }
 
     fn handle_ipv6_packet(
         interface_name: &str,
-        ethernet: &EthernetPacket,
-        tx: UnboundedSender<Action>,
-    ) {
-        let header = Ipv6Packet::new(ethernet.payload());
-        if let Some(header) = header {
-            Self::handle_transport_protocol(
-                interface_name,
-                IpAddr::V6(header.get_source()),
-                IpAddr::V6(header.get_destination()),
-                header.get_next_header(),
-                header.payload(),
-                tx,
-            );
-        } else {
-            println!("[{}]: Malformed IPv6 Packet", interface_name);
-        }
+        packet: &[u8],
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
+        let Some(header) = Ipv6Packet::new(packet) else {
+            log::debug!("[{}]: Malformed IPv6 Packet", interface_name);
+            return Ok(());
+        };
+        Self::handle_transport_protocol(
+            interface_name,
+            IpAddr::V6(header.get_source()),
+            IpAddr::V6(header.get_destination()),
+            header.get_next_header(),
+            header.payload(),
+            tx,
+        )
     }
 
     fn handle_arp_packet(
         interface_name: &str,
         ethernet: &EthernetPacket,
-        tx: UnboundedSender<Action>,
-    ) {
-        let header = ArpPacket::new(ethernet.payload());
-        if let Some(header) = header {
-            tx.send(Action::ArpRecieve(ArpPacketData {
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
+        let Some(header) = ArpPacket::new(ethernet.payload()) else {
+            return Ok(());
+        };
+        send_action(
+            tx,
+            Action::ArpRecieve(ArpPacketData {
                 sender_mac: header.get_sender_hw_addr(),
                 sender_ip: header.get_sender_proto_addr(),
                 target_mac: header.get_target_hw_addr(),
                 target_ip: header.get_target_proto_addr(),
                 operation: header.get_operation(),
-            }))
-            .unwrap();
+            }),
+        )?;
 
-            let raw_str = format!(
-                "[{}]: ARP packet: {}({}) > {}({}); operation: {:?}",
-                interface_name,
-                ethernet.get_source(),
-                header.get_sender_proto_addr(),
-                ethernet.get_destination(),
-                header.get_target_proto_addr(),
-                header.get_operation()
-            );
+        let raw_str = format!(
+            "[{}]: ARP packet: {}({}) > {}({}); operation: {:?}",
+            interface_name,
+            ethernet.get_source(),
+            header.get_sender_proto_addr(),
+            ethernet.get_destination(),
+            header.get_target_proto_addr(),
+            header.get_operation()
+        );
 
-            tx.send(Action::PacketDump(
+        send_action(
+            tx,
+            Action::PacketDump(
                 Local::now(),
                 PacketsInfoTypesEnum::Arp(ARPPacketInfo {
                     interface_name: interface_name.to_string(),
@@ -421,27 +454,54 @@ impl PacketDump {
                     raw_str,
                 }),
                 PacketTypeEnum::Arp,
-            ))
-            .unwrap();
-        }
+            ),
+        )
     }
 
     fn handle_ethernet_frame(
-        interface: &NetworkInterface,
-        ethernet: &EthernetPacket,
-        tx: UnboundedSender<Action>,
-    ) {
-        let interface_name = &interface.name[..];
+        interface_name: &str,
+        packet: &[u8],
+        tx: &UnboundedSender<Action>,
+    ) -> SendResult {
+        // -- frames shorter than an Ethernet header are dropped
+        let Some(ethernet) = EthernetPacket::new(packet) else {
+            return Ok(());
+        };
         match ethernet.get_ethertype() {
-            EtherTypes::Ipv4 => Self::handle_ipv4_packet(interface_name, ethernet, tx),
-            EtherTypes::Ipv6 => Self::handle_ipv6_packet(interface_name, ethernet, tx),
-            EtherTypes::Arp => Self::handle_arp_packet(interface_name, ethernet, tx),
-            _ => {}
+            EtherTypes::Ipv4 => Self::handle_ipv4_packet(interface_name, ethernet.payload(), tx),
+            EtherTypes::Ipv6 => Self::handle_ipv6_packet(interface_name, ethernet.payload(), tx),
+            EtherTypes::Arp => Self::handle_arp_packet(interface_name, &ethernet, tx),
+            _ => Ok(()),
         }
     }
 
-    fn t_logic(tx: UnboundedSender<Action>, interface: NetworkInterface, stop: Arc<AtomicBool>) {
-        let (_, mut receiver) = match pnet::datalink::channel(
+    /// Handles a raw layer-3 packet (no link header) by its IP version nibble.
+    /// Returns `None` when the version is neither 4 nor 6.
+    fn handle_l3_packet(
+        interface_name: &str,
+        packet: &[u8],
+        tx: &UnboundedSender<Action>,
+    ) -> Option<SendResult> {
+        match packet.first().map(|b| b >> 4) {
+            Some(4) => Some(Self::handle_ipv4_packet(interface_name, packet, tx)),
+            Some(6) => Some(Self::handle_ipv6_packet(interface_name, packet, tx)),
+            _ => None,
+        }
+    }
+
+    fn t_logic(
+        tx: UnboundedSender<Action>,
+        interface: NetworkInterface,
+        stop: Arc<AtomicBool>,
+        error: Arc<Mutex<Option<String>>>,
+    ) {
+        let set_error = |msg: String| {
+            log::error!("packetdump [{}]: {}", interface.name, msg);
+            if let Ok(mut e) = error.lock() {
+                *e = Some(msg);
+            }
+        };
+        let mut receiver = match pnet::datalink::channel(
             &interface,
             pnet::datalink::Config {
                 write_buffer_size: 4096,
@@ -455,106 +515,71 @@ impl PacketDump {
                 socket_fd: None,
             },
         ) {
-            Ok(Channel::Ethernet(tx, rx)) => (tx, rx),
+            Ok(Channel::Ethernet(_, rx)) => rx,
             Ok(_) => {
-                tx.send(Action::Error("Unknown or unsupported channel type".into()))
-                    .unwrap();
+                set_error(String::from("Unknown or unsupported channel type"));
                 return;
             }
             Err(e) => {
-                tx.send(Action::Error(format!(
-                    "Unable to create datalink channel: {e}"
-                )))
-                .unwrap();
+                set_error(format!("Unable to create datalink channel: {e}"));
                 return;
             }
         };
 
-        loop {
+        let interface_name = interface.name.as_str();
+        let l3_offset = l3_payload_offset(&interface);
+
+        while !stop.load(Ordering::Relaxed) {
+            let Ok(packet) = receiver.next() else {
+                // -- read timeout or transient error: re-check the stop flag
+                continue;
+            };
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-
-            let mut buf: [u8; 1600] = [0u8; 1600];
-            let mut fake_ethernet_frame = MutableEthernetPacket::new(&mut buf[..]).unwrap();
-
-            match receiver.next() {
-                Ok(packet) => {
-                    let payload_offset;
-                    if cfg!(any(target_os = "macos", target_os = "ios"))
-                        && interface.is_up()
-                        && !interface.is_broadcast()
-                        && ((!interface.is_loopback() && interface.is_point_to_point())
-                            || interface.is_loopback())
-                    {
-                        if interface.is_loopback() {
-                            // The pnet code for BPF loopback adds a zero'd out Ethernet header
-                            payload_offset = 14;
-                        } else {
-                            // Maybe is TUN interface
-                            payload_offset = 0;
-                        }
-                        if packet.len() > payload_offset {
-                            let version = Ipv4Packet::new(&packet[payload_offset..])
-                                .unwrap()
-                                .get_version();
-                            if version == 4 {
-                                fake_ethernet_frame.set_destination(MacAddr(0, 0, 0, 0, 0, 0));
-                                fake_ethernet_frame.set_source(MacAddr(0, 0, 0, 0, 0, 0));
-                                fake_ethernet_frame.set_ethertype(EtherTypes::Ipv4);
-                                fake_ethernet_frame.set_payload(&packet[payload_offset..]);
-                                Self::handle_ethernet_frame(
-                                    &interface,
-                                    &fake_ethernet_frame.to_immutable(),
-                                    tx.clone(),
-                                );
-                                continue;
-                            } else if version == 6 {
-                                fake_ethernet_frame.set_destination(MacAddr(0, 0, 0, 0, 0, 0));
-                                fake_ethernet_frame.set_source(MacAddr(0, 0, 0, 0, 0, 0));
-                                fake_ethernet_frame.set_ethertype(EtherTypes::Ipv6);
-                                fake_ethernet_frame.set_payload(&packet[payload_offset..]);
-                                Self::handle_ethernet_frame(
-                                    &interface,
-                                    &fake_ethernet_frame.to_immutable(),
-                                    tx.clone(),
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    Self::handle_ethernet_frame(
-                        &interface,
-                        &EthernetPacket::new(packet).unwrap(),
-                        tx.clone(),
-                    );
-                }
-                // Err(e) => println!("packetdump: unable to receive packet: {}", e),
-                Err(e) => {}
+            let l3_result = l3_offset
+                .and_then(|offset| packet.get(offset..))
+                .and_then(|l3| Self::handle_l3_packet(interface_name, l3, &tx));
+            let result = match l3_result {
+                Some(result) => result,
+                None => Self::handle_ethernet_frame(interface_name, packet, &tx),
+            };
+            if result.is_err() {
+                // -- the action receiver is gone (app shutting down)
+                break;
             }
         }
     }
 
+    /// Spawns a capture thread for the active interface, stopping any previous one.
+    /// Each thread gets its own stop flag, so an old thread still finishing its
+    /// last read can never be revived by the new one.
     fn start_loop(&mut self) {
-        if self.loop_thread.is_none() {
-            let tx = self.action_tx.clone().unwrap();
-            let interface = self.active_interface.clone().unwrap();
-            // self.dump_stop.store(false, Ordering::Relaxed);
-            // let paused = self.dump_paused.clone();
-            let dump_stop = self.dump_stop.clone();
-            let t_handle = thread::spawn(move || {
-                Self::t_logic(tx, interface, dump_stop);
-            });
-            self.loop_thread = Some(t_handle);
+        self.stop_loop();
+        let (Some(tx), Some(interface)) = (self.action_tx.clone(), self.active_interface.clone())
+        else {
+            return;
+        };
+        if let Ok(mut e) = self.capture_error.lock() {
+            *e = None;
         }
+        let dump_stop = Arc::new(AtomicBool::new(false));
+        self.dump_stop = dump_stop.clone();
+        let error = self.capture_error.clone();
+        self.loop_thread = Some(thread::spawn(move || {
+            Self::t_logic(tx, interface, dump_stop, error);
+        }));
     }
 
-    fn restart_loop(&mut self) {
+    /// Signals the capture thread to stop. It exits after its current read
+    /// (bounded by the 1s read timeout); it is not joined so the UI never blocks.
+    fn stop_loop(&mut self) {
         self.dump_stop.store(true, Ordering::Relaxed);
+        self.loop_thread = None;
     }
 
     pub fn get_array_by_packet_type(
-        &mut self,
+        &self,
         packet_type: PacketTypeEnum,
     ) -> &Vec<(DateTime<Local>, PacketsInfoTypesEnum)> {
         match packet_type {
@@ -567,23 +592,11 @@ impl PacketDump {
         }
     }
 
-    pub fn get_arp_packages(&self) -> Vec<(DateTime<Local>, PacketsInfoTypesEnum)> {
-        let a = &self.arp_packets.get_vec().to_vec();
-        a.clone()
-    }
-
     pub fn clone_array_by_packet_type(
         &self,
         packet_type: PacketTypeEnum,
     ) -> Vec<(DateTime<Local>, PacketsInfoTypesEnum)> {
-        match packet_type {
-            PacketTypeEnum::Arp => self.arp_packets.get_vec().to_vec(),
-            PacketTypeEnum::Tcp => self.tcp_packets.get_vec().to_vec(),
-            PacketTypeEnum::Udp => self.udp_packets.get_vec().to_vec(),
-            PacketTypeEnum::Icmp => self.icmp_packets.get_vec().to_vec(),
-            PacketTypeEnum::Icmp6 => self.icmp6_packets.get_vec().to_vec(),
-            PacketTypeEnum::All => self.all_packets.get_vec().to_vec(),
-        }
+        self.get_array_by_packet_type(packet_type).to_vec()
     }
 
     fn set_scrollbar_height(&mut self) {
@@ -593,75 +606,35 @@ impl PacketDump {
         }
     }
 
-    fn previous_in_table(&mut self) {
-        let index = match self.table_state.selected() {
-            Some(index) => {
-                let logs = self.get_array_by_packet_type(self.packet_type);
-                let logs_len = logs.len();
-                if index == 0 {
-                    if logs_len > 0 { logs.len() - 1 } else { 0 }
-                } else {
-                    index - 1
-                }
-            }
-            None => 0,
-        };
+    fn select_in_table(&mut self, index: usize) {
         self.table_state.select(Some(index));
         self.scrollbar_state = self.scrollbar_state.position(index);
+    }
+
+    fn previous_in_table(&mut self) {
+        let logs_len = self.get_array_by_packet_type(self.packet_type).len();
+        let index = match self.table_state.selected() {
+            Some(0) => logs_len.saturating_sub(1),
+            Some(index) => index - 1,
+            None => 0,
+        };
+        self.select_in_table(index);
     }
 
     fn next_in_table(&mut self) {
+        let logs_len = self.get_array_by_packet_type(self.packet_type).len();
         let index = match self.table_state.selected() {
-            Some(index) => {
-                let logs = self.get_array_by_packet_type(self.packet_type);
-                if logs.is_empty() || index >= logs.len() - 1 {
-                    0
-                } else {
-                    index + 1
-                }
-            }
-            None => 0,
+            Some(index) if index + 1 < logs_len => index + 1,
+            _ => 0,
         };
-        self.table_state.select(Some(index));
-        self.scrollbar_state = self.scrollbar_state.position(index);
+        self.select_in_table(index);
     }
 
-    fn get_table_rows_by_packet_type<'a>(&mut self, packet_type: PacketTypeEnum) -> Vec<Row<'a>> {
-        let f_str = self.filter_str.clone();
-        let logs_data = self.get_array_by_packet_type(packet_type);
-        let mut logs: Vec<(DateTime<Local>, PacketsInfoTypesEnum)> = vec![];
-        for (d, p) in logs_data {
-            match p {
-                PacketsInfoTypesEnum::Icmp(log) => {
-                    if log.raw_str.contains(f_str.as_str()) {
-                        logs.push((d.to_owned(), p.to_owned()));
-                    }
-                }
-                PacketsInfoTypesEnum::Arp(log) => {
-                    if log.raw_str.contains(f_str.as_str()) {
-                        logs.push((d.to_owned(), p.to_owned()));
-                    }
-                }
-                PacketsInfoTypesEnum::Icmp6(log) => {
-                    if log.raw_str.contains(f_str.as_str()) {
-                        logs.push((d.to_owned(), p.to_owned()));
-                    }
-                }
-                PacketsInfoTypesEnum::Udp(log) => {
-                    if log.raw_str.contains(f_str.as_str()) {
-                        logs.push((d.to_owned(), p.to_owned()));
-                    }
-                }
-                PacketsInfoTypesEnum::Tcp(log) => {
-                    if log.raw_str.contains(f_str.as_str()) {
-                        logs.push((d.to_owned(), p.to_owned()));
-                    }
-                }
-            }
-        }
-
-        let rows: Vec<Row> = logs
+    fn get_table_rows_by_packet_type(&self, packet_type: PacketTypeEnum) -> Vec<Row<'static>> {
+        let f_str = self.filter_str.as_str();
+        self.get_array_by_packet_type(packet_type)
             .iter()
+            .filter(|(_, p)| packet_raw_str(p).contains(f_str))
             .map(|(time, log)| {
                 let t = time.format("%H:%M:%S").to_string();
                 let mut spans = vec![];
@@ -876,11 +849,15 @@ impl PacketDump {
                     Cell::from(line),
                 ])
             })
-            .collect();
-        rows
+            .collect()
     }
 
-    fn make_table(rows: Vec<Row>, packet_type: PacketTypeEnum, dump_paused: bool) -> Table {
+    fn make_table<'a>(
+        rows: Vec<Row<'a>>,
+        packet_type: PacketTypeEnum,
+        dump_paused: bool,
+        capture_error: Option<String>,
+    ) -> Table<'a> {
         let header = Row::new(vec!["time", "packet log"])
             .style(Style::default().fg(Color::Yellow))
             .top_margin(1)
@@ -923,17 +900,30 @@ impl PacketDump {
             ),
             Span::styled("ump:", Style::default().fg(Color::Yellow)),
         ];
-        if dump_paused {
+        if capture_error.is_some() {
+            dump_spans.push(Span::styled("error", Style::default().fg(Color::Red)))
+        } else if dump_paused {
             dump_spans.push(Span::styled("paused", Style::default().fg(Color::DarkGray)))
         } else {
             dump_spans.push(Span::styled("running", Style::default().fg(Color::Green)))
         }
         dump_spans.push(Span::styled("|", Style::default().fg(Color::Yellow)));
 
-        let table = Table::new(rows, [Constraint::Min(10), Constraint::Percentage(100)])
+        let mut block = Block::default();
+        if let Some(err) = capture_error {
+            block = block.title_bottom(
+                Line::from(Span::styled(
+                    format!("|{err}|"),
+                    Style::default().fg(Color::Red),
+                ))
+                .centered(),
+            );
+        }
+
+        Table::new(rows, [Constraint::Min(10), Constraint::Percentage(100)])
             .header(header)
             .block(
-                Block::default()
+                block
                     .title_top(Line::from(dump_spans).right_aligned())
                     .title_bottom(
                         Line::from(vec![
@@ -978,21 +968,19 @@ impl PacketDump {
                 String::from(char::from_u32(0x25b6).unwrap_or('>')),
                 Style::default().fg(Color::Red),
             ))
-            .column_spacing(1);
-        table
+            .column_spacing(1)
     }
 
     pub fn make_scrollbar<'a>() -> Scrollbar<'a> {
-        let scrollbar = Scrollbar::default()
+        Scrollbar::default()
             .orientation(ScrollbarOrientation::VerticalRight)
             .style(Style::default().fg(Color::Rgb(100, 100, 100)))
             .begin_symbol(None)
-            .end_symbol(None);
-        scrollbar
+            .end_symbol(None)
     }
 
     fn make_input(&self, scroll: usize) -> Paragraph<'_> {
-        let input = Paragraph::new(self.input.value())
+        Paragraph::new(self.input.value())
             .style(Style::default().fg(Color::Green))
             .scroll((0, scroll as u16))
             .block(
@@ -1032,12 +1020,17 @@ impl PacketDump {
                         ])
                         .left_aligned(),
                     ),
-            );
-        input
+            )
     }
 
     fn set_filter_str(&mut self, value: String) {
         self.filter_str = value;
+    }
+}
+
+impl Drop for PacketDump {
+    fn drop(&mut self) {
+        self.stop_loop();
     }
 }
 
@@ -1057,10 +1050,7 @@ impl Component for PacketDump {
                 Mode::Normal => return Ok(None),
                 Mode::Input => match key.code {
                     KeyCode::Enter => {
-                        if let Some(sender) = &self.action_tx {
-                            self.set_filter_str(self.input.value().to_string());
-                            // self.set_cidr(self.input.value().to_string(), true);
-                        }
+                        self.set_filter_str(self.input.value().to_string());
                         Action::ModeChange(Mode::Normal)
                     }
                     _ => {
@@ -1077,43 +1067,18 @@ impl Component for PacketDump {
     }
 
     fn update(&mut self, action: Action) -> Result<Option<Action>> {
-        // -- change thread loop if interface is changed
-        if self.changed_interface {
-            if let Some(ref lt) = self.loop_thread {
-                if lt.is_finished() {
-                    self.dump_stop.store(true, Ordering::SeqCst);
-                    self.loop_thread = None;
-                    self.dump_stop.store(false, Ordering::SeqCst);
-                    self.start_loop();
-                    self.changed_interface = false;
-                }
-            } else {
-                // thread already finished or never started, ensure clean state
-                self.dump_stop.store(true, Ordering::SeqCst);
-                self.loop_thread = None;
-                self.dump_stop.store(false, Ordering::SeqCst);
-                self.start_loop();
-                self.changed_interface = false;
-            }
-        }
-
         // -- tab change
         if let Action::TabChange(tab) = action {
-            self.tab_changed(tab).unwrap();
+            self.tab_changed(tab)?;
         }
-        // -- active interface set
+        // -- active interface set: (re)start capturing on it
         if let Action::ActiveInterface(ref interface) = action {
-            let mut was_none = false;
-            if self.active_interface.is_none() {
-                was_none = true;
-            }
             self.active_interface = Some(interface.clone());
-            if was_none {
-                self.start_loop();
-            } else {
-                self.changed_interface = true;
-                self.restart_loop();
-            }
+            self.start_loop();
+        }
+        // -- stop the capture thread on quit
+        if let Action::Quit = action {
+            self.stop_loop();
         }
         if self.active_tab == TabsEnum::Packets {
             // -- prev & next select item in table
@@ -1123,36 +1088,26 @@ impl Component for PacketDump {
             if let Action::Up = action {
                 self.previous_in_table();
             }
-            if let Action::Left = action {
-                self.packet_type = self.packet_type.previous();
-                self.set_scrollbar_height();
-                self.table_state.select(Some(0));
-                self.set_scrollbar_height();
-            }
-            if let Action::Right = action {
-                self.packet_type = self.packet_type.next();
-                self.set_scrollbar_height();
-                self.table_state.select(Some(0));
-                self.set_scrollbar_height();
-            }
-            // -- dumping toggle
-            if let Action::DumpToggle = action {
-                if self.dump_paused.load(Ordering::Relaxed) {
-                    self.dump_paused.store(false, Ordering::Relaxed);
-                    self.start_loop();
+            if let Action::Left | Action::Right = action {
+                self.packet_type = if let Action::Left = action {
+                    self.packet_type.previous()
                 } else {
-                    self.dump_paused.store(true, Ordering::Relaxed);
-                    self.loop_thread = None;
-                }
+                    self.packet_type.next()
+                };
+                self.set_scrollbar_height();
+                self.select_in_table(0);
+            }
+            // -- dumping toggle: the capture thread keeps running (other tabs
+            // -- consume its packets); only storing packets here is paused
+            if let Action::DumpToggle = action {
+                self.dump_paused = !self.dump_paused;
             }
 
             // -- MODE CHANGE
             if let Action::ModeChange(mode) = action {
-                self.action_tx
-                    .clone()
-                    .unwrap()
-                    .send(Action::AppModeChange(mode))
-                    .unwrap();
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(Action::AppModeChange(mode));
+                }
                 self.mode = mode;
             }
 
@@ -1164,18 +1119,18 @@ impl Component for PacketDump {
         }
 
         // -- packet recieved
-        if !self.dump_paused.load(Ordering::Relaxed) {
-            if let Action::PacketDump(time, packet, packet_type) = action {
-                match packet_type {
-                    PacketTypeEnum::Tcp => self.tcp_packets.push((time, packet.clone())),
-                    PacketTypeEnum::Arp => self.arp_packets.push((time, packet.clone())),
-                    PacketTypeEnum::Udp => self.udp_packets.push((time, packet.clone())),
-                    PacketTypeEnum::Icmp => self.icmp_packets.push((time, packet.clone())),
-                    PacketTypeEnum::Icmp6 => self.icmp6_packets.push((time, packet.clone())),
-                    _ => {}
-                }
-                self.all_packets.push((time, packet.clone()));
+        if !self.dump_paused
+            && let Action::PacketDump(time, packet, packet_type) = action
+        {
+            match packet_type {
+                PacketTypeEnum::Tcp => self.tcp_packets.push((time, packet.clone())),
+                PacketTypeEnum::Arp => self.arp_packets.push((time, packet.clone())),
+                PacketTypeEnum::Udp => self.udp_packets.push((time, packet.clone())),
+                PacketTypeEnum::Icmp => self.icmp_packets.push((time, packet.clone())),
+                PacketTypeEnum::Icmp6 => self.icmp6_packets.push((time, packet.clone())),
+                PacketTypeEnum::All => {}
             }
+            self.all_packets.push((time, packet));
         }
 
         Ok(None)
@@ -1190,26 +1145,24 @@ impl Component for PacketDump {
         if self.active_tab == TabsEnum::Packets {
             let layout = get_vertical_layout(area);
             let mut table_rect = layout.bottom;
-            table_rect.y += 1;
-            table_rect.height -= 1;
+            table_rect.y = table_rect.y.saturating_add(1);
+            table_rect.height = table_rect.height.saturating_sub(1);
 
             // -- TABLE
-            let mut dump_paused = false;
-            if self.dump_paused.load(Ordering::Relaxed) {
-                dump_paused = true;
-            }
+            let capture_error = self.capture_error.lock().ok().and_then(|e| e.clone());
             let rows = self.get_table_rows_by_packet_type(self.packet_type);
-            let table = Self::make_table(rows, self.packet_type, dump_paused);
+            let table = Self::make_table(rows, self.packet_type, self.dump_paused, capture_error);
             f.render_stateful_widget(table, table_rect, &mut self.table_state.clone());
 
             // -- INPUT
             let input_size: u16 = INPUT_SIZE as u16;
             let input_rect = Rect::new(
-                table_rect.width - (input_size + 1),
-                table_rect.y + 1,
+                table_rect.width.saturating_sub(input_size + 1),
+                table_rect.y.saturating_add(1),
                 input_size,
                 3,
-            );
+            )
+            .intersection(area);
             // -- INPUT_SIZE - 3 is offset for border + 1char for cursor
             let scroll = self.input.visual_scroll(INPUT_SIZE - 3);
             let block = self.make_input(scroll);
@@ -1218,10 +1171,11 @@ impl Component for PacketDump {
             match self.mode {
                 Mode::Input => {
                     f.set_cursor_position(Position {
-                        x: input_rect.x
-                            + ((self.input.visual_cursor()).max(scroll) - scroll) as u16
-                            + 1,
-                        y: input_rect.y + 1,
+                        x: input_rect.x.saturating_add(
+                            (self.input.visual_cursor().saturating_sub(scroll) as u16)
+                                .saturating_add(1),
+                        ),
+                        y: input_rect.y.saturating_add(1),
                     });
                 }
                 Mode::Normal => {}
@@ -1230,8 +1184,8 @@ impl Component for PacketDump {
             // -- SCROLLBAR
             let scrollbar = Self::make_scrollbar();
             let mut scroll_rect = table_rect;
-            scroll_rect.y += 1;
-            scroll_rect.height -= 1;
+            scroll_rect.y = scroll_rect.y.saturating_add(1);
+            scroll_rect.height = scroll_rect.height.saturating_sub(1);
             f.render_stateful_widget(
                 scrollbar,
                 scroll_rect.inner(Margin {
@@ -1248,6 +1202,55 @@ impl Component for PacketDump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal IPv4 header (20 bytes) carrying `payload` with protocol `proto`.
+    fn ipv4_packet(proto: u8, payload: &[u8]) -> Vec<u8> {
+        let total = (20 + payload.len()) as u16;
+        let mut p = vec![
+            0x45, 0, 0, 0, 0, 0, 0, 0, 64, proto, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+        ];
+        p[2..4].copy_from_slice(&total.to_be_bytes());
+        p.extend_from_slice(payload);
+        p
+    }
+
+    #[test]
+    fn short_icmp_echo_and_tiny_frames_do_not_panic() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // -- echo request (type 8) with only 4..7 bytes: IcmpPacket parses, echo does not
+        for len in 4..8 {
+            let mut icmp = vec![0u8; len];
+            icmp[0] = 8;
+            let ip = ipv4_packet(1, &icmp);
+            assert!(PacketDump::handle_l3_packet("t0", &ip, &tx).is_some());
+            assert!(PacketDump::handle_ethernet_frame("t0", &ip[..3], &tx).is_ok());
+        }
+        assert!(rx.try_recv().is_err());
+        // -- a full echo request is reported
+        let ip = ipv4_packet(1, &[8, 0, 0, 0, 0, 1, 0, 2]);
+        assert!(matches!(
+            PacketDump::handle_l3_packet("t0", &ip, &tx),
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::PacketDump(_, PacketsInfoTypesEnum::Icmp(_), _))
+        ));
+        // -- unknown version nibble falls back to Ethernet parsing
+        assert!(PacketDump::handle_l3_packet("t0", &[0x00, 1, 2], &tx).is_none());
+        assert!(PacketDump::handle_l3_packet("t0", &[], &tx).is_none());
+    }
+
+    #[test]
+    fn send_fails_gracefully_when_receiver_dropped() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let ip = ipv4_packet(1, &[8, 0, 0, 0, 0, 1, 0, 2]);
+        assert!(matches!(
+            PacketDump::handle_l3_packet("t0", &ip, &tx),
+            Some(Err(ReceiverGone))
+        ));
+    }
 
     #[test]
     fn icmp6_type_labels_cover_known_types_and_unknown_fallback() {

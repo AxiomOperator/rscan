@@ -1,19 +1,15 @@
 use color_eyre::eyre::Result;
-use color_eyre::owo_colors::OwoColorize;
-use dns_lookup::lookup_host;
-use futures::StreamExt;
-use futures::{future::join_all, stream};
 
 use ratatui::style::Stylize;
 
-use core::str;
 use port_desc::{PortDescription, TransportProtocol};
 use ratatui::{prelude::*, widgets::*};
 use std::net::IpAddr;
-use std::{string, time::Duration};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::Component;
+use super::discovery::{Discovery, next_index, previous_index};
 use crate::enums::COMMON_PORTS;
 use crate::scan_core::ports::{POOL_SIZE, scan_tcp_ports};
 use crate::{
@@ -76,22 +72,19 @@ impl Ports {
     }
 
     fn process_ip(&mut self, ip: &str) {
-        let tx = self.action_tx.clone().unwrap();
-        let ip_clone = ip.to_string();
-
         // The IP is added immediately with empty hostname; the async task
-        // will fill in the hostname via HostnamePortsUpdate action. The
+        // will fill in the hostname via HostnameUpdate action. The
         // resolver runs blocking syscalls on a dedicated thread internally.
-        tokio::spawn(async move {
-            let hip: IpAddr = ip_clone.parse().unwrap();
-            if let Some(hostname) = crate::scan_core::discovery::resolve_hostname(hip).await {
-                let _ = tx.send(Action::HostnameUpdate(ip_clone, hostname));
-            }
-        });
+        if let (Some(tx), Ok(hip)) = (self.action_tx.clone(), ip.parse::<IpAddr>()) {
+            let ip_clone = ip.to_string();
+            tokio::spawn(async move {
+                if let Some(hostname) = crate::scan_core::discovery::resolve_hostname(hip).await {
+                    let _ = tx.send(Action::HostnameUpdate(ip_clone, hostname));
+                }
+            });
+        }
 
-        if let Some(n) = self.ip_ports.iter_mut().find(|item| item.ip == ip) {
-            n.ip = ip.to_string();
-        } else {
+        if !self.ip_ports.iter().any(|item| item.ip == ip) {
             self.ip_ports.push(ScannedIpPorts {
                 ip: ip.to_string(),
                 hostname: String::new(),
@@ -99,85 +92,48 @@ impl Ports {
                 ports: Vec::new(),
             });
 
-            self.ip_ports.sort_by(|a, b| {
-                let a_ip: IpAddr = a.ip.parse::<IpAddr>().unwrap();
-                let b_ip: IpAddr = b.ip.parse::<IpAddr>().unwrap();
-                a_ip.cmp(&b_ip)
-            });
+            self.ip_ports
+                .sort_by_key(|item| item.ip.parse::<IpAddr>().ok());
         }
 
         self.set_scrollbar_height();
     }
 
     fn set_scrollbar_height(&mut self) {
-        let mut ip_len = 0;
-        if !self.ip_ports.is_empty() {
-            ip_len = self.ip_ports.len() - 1;
-        }
+        let ip_len = self.ip_ports.len().saturating_sub(1);
         self.scrollbar_state = self.scrollbar_state.content_length(ip_len);
     }
 
-    pub fn make_scrollbar<'a>() -> Scrollbar<'a> {
-        let scrollbar = Scrollbar::default()
-            .orientation(ScrollbarOrientation::VerticalRight)
-            .style(Style::default().fg(Color::Rgb(100, 100, 100)))
-            .begin_symbol(None)
-            .end_symbol(None);
-        scrollbar
-    }
-
-    fn previous_in_list(&mut self) {
-        let index = match self.list_state.selected() {
-            Some(index) => {
-                if index == 0 {
-                    if self.ip_ports.is_empty() {
-                        0
-                    } else {
-                        self.ip_ports.len() - 1
-                    }
-                } else {
-                    index - 1
-                }
-            }
-            None => 0,
-        };
-        self.list_state.select(Some(index));
-        self.scrollbar_state = self.scrollbar_state.position(index);
-    }
-
-    fn next_in_list(&mut self) {
-        let index = match self.list_state.selected() {
-            Some(index) => {
-                let mut s_ip_len = 0;
-                if !self.ip_ports.is_empty() {
-                    s_ip_len = self.ip_ports.len() - 1;
-                }
-                if index >= s_ip_len { 0 } else { index + 1 }
-            }
-            None => 0,
-        };
+    fn select_in_list(&mut self, index: usize) {
         self.list_state.select(Some(index));
         self.scrollbar_state = self.scrollbar_state.position(index);
     }
 
     fn scan_ports(&mut self, index: usize) {
-        if index >= self.ip_ports.len() {
+        let Some(tx) = self.action_tx.clone() else {
+            return;
+        };
+        let Some(entry) = self.ip_ports.get_mut(index) else {
             return; // -- index out of bounds
-        }
+        };
+        let Ok(ip) = entry.ip.parse::<IpAddr>() else {
+            return;
+        };
 
-        self.ip_ports[index].state = PortsScanState::Scanning;
+        entry.state = PortsScanState::Scanning;
 
-        let tx = self.action_tx.clone().unwrap();
-        let ip: IpAddr = self.ip_ports[index].ip.parse().unwrap();
+        // -- results are keyed by IP, not list index: the list is re-sorted
+        // whenever discovery adds hosts while the scan runs
+        let ip_key = entry.ip.clone();
         let ports = COMMON_PORTS.to_vec();
 
         tokio::spawn(async move {
             let open_ports =
                 scan_tcp_ports(ip, &ports, POOL_SIZE, Duration::from_secs(2), None).await;
             for port in open_ports {
-                let _ = tx.send(Action::PortScan(index, port));
+                let _ = tx.send(Action::PortScan(ip_key.clone(), port));
             }
-            let _ = tx.send(Action::PortScanDone(index));
+            let _ = tx.send(Action::PortScanDone(ip_key));
         });
     }
 
@@ -187,9 +143,10 @@ impl Ports {
         }
     }
 
-    fn store_scanned_port(&mut self, index: usize, port: u16) {
-        let ip_ports = &mut self.ip_ports[index];
-        if !ip_ports.ports.contains(&port) {
+    fn store_scanned_port(&mut self, ip: &str, port: u16) {
+        if let Some(ip_ports) = self.ip_ports.iter_mut().find(|item| item.ip == ip)
+            && !ip_ports.ports.contains(&port)
+        {
             ip_ports.ports.push(port);
         }
     }
@@ -224,14 +181,14 @@ impl Ports {
 
                     if let Some(pd) = &self.port_desc {
                         let p_type = pd.get_port_service_name(p.to_owned(), TransportProtocol::Tcp);
-                        let p_type_str = format!("({})", p_type).to_string();
+                        let p_type_str = format!("({})", p_type);
                         ports_spans.push(p_type_str.clone().light_magenta());
                         line_size += p_type_str.len();
                     }
 
                     ports_spans.push(", ".yellow());
 
-                    let t_width: usize = (rect.width as usize) - 8;
+                    let t_width: usize = (rect.width as usize).saturating_sub(8);
                     if line_size >= t_width {
                         line_size = 0;
                         lines.push(Line::from(ports_spans.clone()));
@@ -286,10 +243,6 @@ impl Ports {
 }
 
 impl Component for Ports {
-    fn init(&mut self, area: Size) -> Result<()> {
-        Ok(())
-    }
-
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -306,23 +259,24 @@ impl Component for Ports {
 
     fn update(&mut self, action: Action) -> Result<Option<Action>> {
         if let Action::Tick = action {
-            let mut s_index = self.spinner_index + 1;
-            s_index %= SPINNER_SYMBOLS.len() - 1;
-            self.spinner_index = s_index;
+            self.spinner_index = (self.spinner_index + 1) % SPINNER_SYMBOLS.len();
         }
 
         // -- tab change
         if let Action::TabChange(tab) = action {
-            self.tab_changed(tab).unwrap();
+            self.tab_changed(tab)?;
         }
 
         if self.active_tab == TabsEnum::Ports {
             // -- prev & next select item in list
             if let Action::Down = action {
-                self.next_in_list();
+                self.select_in_list(next_index(self.list_state.selected(), self.ip_ports.len()));
             }
             if let Action::Up = action {
-                self.previous_in_list();
+                self.select_in_list(previous_index(
+                    self.list_state.selected(),
+                    self.ip_ports.len(),
+                ));
             }
 
             if let Action::ScanCidr = action {
@@ -330,24 +284,26 @@ impl Component for Ports {
             }
         }
 
-        if let Action::PortScan(index, port) = action {
-            self.store_scanned_port(index, port);
+        if let Action::PortScan(ref ip, port) = action {
+            self.store_scanned_port(ip, port);
         }
 
-        if let Action::PortScanDone(index) = action {
-            self.ip_ports[index].state = PortsScanState::Done;
+        if let Action::PortScanDone(ref ip) = action
+            && let Some(n) = self.ip_ports.iter_mut().find(|item| item.ip == *ip)
+        {
+            n.state = PortsScanState::Done;
         }
 
         // -- PING IP
-        if let Action::PingIp(ref ip) = action {
+        if let Action::PingIp(_, ref ip) = action {
             self.process_ip(ip);
         }
 
         // -- hostname update from async DNS lookup
-        if let Action::HostnameUpdate(ref ip, ref host) = action {
-            if let Some(n) = self.ip_ports.iter_mut().find(|item| item.ip == *ip) {
-                n.hostname = host.clone();
-            }
+        if let Action::HostnameUpdate(ref ip, ref host) = action
+            && let Some(n) = self.ip_ports.iter_mut().find(|item| item.ip == *ip)
+        {
+            n.hostname = host.clone();
         }
 
         Ok(None)
@@ -359,17 +315,17 @@ impl Component for Ports {
 
             let mut list_rect = layout.bottom;
             list_rect.y += 1;
-            list_rect.height -= 1;
+            list_rect.height = list_rect.height.saturating_sub(1);
 
             // -- LIST
             let list = self.make_list(list_rect);
             f.render_stateful_widget(list, list_rect, &mut self.list_state.clone());
 
             // -- SCROLLBAR
-            let scrollbar = Self::make_scrollbar();
+            let scrollbar = Discovery::make_scrollbar();
             let mut scroll_rect = list_rect;
             scroll_rect.y += 1;
-            scroll_rect.height -= 2;
+            scroll_rect.height = scroll_rect.height.saturating_sub(2);
             f.render_stateful_widget(
                 scrollbar,
                 scroll_rect.inner(Margin {

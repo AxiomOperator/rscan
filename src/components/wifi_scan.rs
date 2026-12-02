@@ -1,8 +1,8 @@
-use chrono::{DateTime, Local, Timelike};
-use config::Source;
+use chrono::{DateTime, Local};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio_wifiscanner::Wifi;
 
 use color_eyre::eyre::Result;
 use ratatui::{prelude::*, widgets::*};
@@ -12,7 +12,6 @@ use crate::{
     action::Action,
     config::DEFAULT_BORDER_STYLE,
     layout::{get_horizontal_layout, get_vertical_layout},
-    mode::Mode,
     scan_core::wifi::scan_wifi,
     tui::Frame,
 };
@@ -43,6 +42,9 @@ pub struct WifiScan {
     pub wifis: Vec<WifiInfo>,
     pub signal_tick: [f64; 2],
     show_graph: bool,
+    /// Set while a scan runs, so a slow `iw scan` is never overlapped by
+    /// the next one (the second would fail with "Device busy").
+    scan_in_flight: Arc<AtomicBool>,
 }
 
 impl Default for WifiScan {
@@ -89,6 +91,7 @@ impl WifiScan {
             wifis: Vec::new(),
             action_tx: None,
             signal_tick: [0.0, 40.0],
+            scan_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -102,9 +105,8 @@ impl WifiScan {
             let percent = ((s_clamp - MIN_DBM) / (MAX_DBM - MIN_DBM)).clamp(0.0, 1.0);
 
             let p = (percent * 10.0) as usize;
-            let gauge: String = std::iter::repeat(char::from_u32(0x25a8).unwrap_or('#'))
-                .take(p)
-                .collect();
+            let gauge: String =
+                std::iter::repeat_n(char::from_u32(0x25a8).unwrap_or('#'), p).collect();
 
             let signal = format!("({}){}", w.signal, gauge);
             let color = (percent * ((COLORS_SIGNAL.len() - 1) as f32)) as usize;
@@ -129,7 +131,7 @@ impl WifiScan {
             ]));
         }
 
-        let table = Table::new(
+        Table::new(
             rows,
             [
                 Constraint::Length(9),
@@ -156,16 +158,23 @@ impl WifiScan {
                 .border_type(DEFAULT_BORDER_STYLE)
                 .padding(Padding::new(1, 0, 1, 0)),
         )
-        .column_spacing(1);
-        table
+        .column_spacing(1)
     }
 
     pub fn scan(&mut self) {
-        let tx = self.action_tx.clone().unwrap();
+        let Some(tx) = self.action_tx.clone() else {
+            return;
+        };
+        if self.scan_in_flight.swap(true, Ordering::AcqRel) {
+            return; // -- previous scan still running
+        }
+        let in_flight = self.scan_in_flight.clone();
         // -- scan_wifi() is async and runs independently, so it doesn't block
         // the main event loop's action processing.
         tokio::spawn(async move {
-            match scan_wifi().await {
+            let result = scan_wifi().await;
+            in_flight.store(false, Ordering::Release);
+            match result {
                 Ok(entries) => {
                     let mut wifi_nets: Vec<WifiInfo> = Vec::new();
                     let now = Local::now();
@@ -187,7 +196,7 @@ impl WifiScan {
         });
     }
 
-    fn parse_networks_data(&mut self, nets: &Vec<WifiInfo>) {
+    fn parse_networks_data(&mut self, nets: &[WifiInfo]) {
         // -- clear signal values
         self.wifis.iter_mut().for_each(|item| {
             item.signal = 0.0;
@@ -205,7 +214,10 @@ impl WifiScan {
             .sort_by(|a, b| match (a.signal < 0.0, b.signal < 0.0) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
-                _ => b.signal.partial_cmp(&a.signal).unwrap(),
+                _ => b
+                    .signal
+                    .partial_cmp(&a.signal)
+                    .unwrap_or(std::cmp::Ordering::Equal),
             });
     }
 

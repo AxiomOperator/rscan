@@ -67,13 +67,13 @@ Exit codes: `0` success, `1` scan error (with the `error` field set in JSON mode
 The same scanning engine powers both the TUI and the CLI (`src/scan_core/`), so results are consistent between the two.
 
 ## *Notes*:
-- Must be run with root privileges. 
-- After `cargo install` You may try to change binary file chown & chmod
-- Export default path is in the user's `$HOME` directory (linux & macos)
+- Raw sockets need privileges: run with `sudo netscanner`, or (Linux) grant the binary the network capabilities once and run it as yourself:
 ```
-sudo chown root:user /home/user/.cargo/bin/netscanner
-sudo chmod u+s /home/user/.cargo/bin/netscanner
+sudo setcap cap_net_raw,cap_net_admin+ep "$(command -v netscanner)"
 ```
+  The Debian package does this on install (it is no longer setuid root). With capabilities, `netscanner` never runs as root: it keeps only `CAP_NET_RAW`/`CAP_NET_ADMIN`, passing them to `iw` for the WiFi scan.
+- Avoid setuid-root installs (`chmod u+s`). They still work and are hardened (environment reduced to an allowlist with a fixed `PATH`, `NETSCANNER_DATA`/`NETSCANNER_CONFIG` ignored, `iw`/`ip` run from system directories only, log/config/export files accessed with the invoking user's permissions; off Linux, file access is refused), but capabilities grant far less.
+- Exports go to `~/.netscanner` of the user who started `netscanner` (the `sudo` caller when run via `sudo`). Existing files are never overwritten.
 
 ## Install on `Arch Linux`
 ```

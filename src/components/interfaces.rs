@@ -1,4 +1,3 @@
-use ipnetwork::IpNetwork;
 use pnet::{
     datalink::{self, NetworkInterface},
     util::MacAddr,
@@ -15,7 +14,6 @@ use crate::{
     action::Action,
     config::DEFAULT_BORDER_STYLE,
     layout::{get_horizontal_layout, get_vertical_layout},
-    mode::Mode,
     tui::Frame,
 };
 
@@ -25,6 +23,10 @@ pub struct Interfaces {
     last_update_time: Instant,
     active_interfaces: Vec<NetworkInterface>,
     active_interface_index: usize,
+    /// Name of the selected interface. The list is rebuilt on every
+    /// refresh, so the selection is tracked by name and the index is
+    /// re-resolved afterwards.
+    active_interface_name: Option<String>,
 }
 
 impl Default for Interfaces {
@@ -41,6 +43,7 @@ impl Interfaces {
             last_update_time: Instant::now(),
             active_interfaces: Vec::new(),
             active_interface_index: 0,
+            active_interface_name: None,
         }
     }
 
@@ -51,41 +54,68 @@ impl Interfaces {
         let interfaces = datalink::interfaces();
         for intf in &interfaces {
             // -- get active interface with non-local IP
-            if (cfg!(windows) || intf.is_up()) && !intf.ips.is_empty() {
-                // Windows doesn't have the is_up() method
-                for ip in &intf.ips {
-                    if let IpAddr::V4(ipv4) = ip.ip() {
-                        if ipv4.is_private() && !ipv4.is_loopback() && !ipv4.is_unspecified() {
-                            self.active_interfaces.push(intf.clone());
-                            break;
-                        }
+            // (Windows doesn't have the is_up() method)
+            if (cfg!(windows) || intf.is_up())
+                && intf.ips.iter().any(|ip| match ip.ip() {
+                    IpAddr::V4(ipv4) => {
+                        ipv4.is_private() && !ipv4.is_loopback() && !ipv4.is_unspecified()
                     }
-                }
+                    IpAddr::V6(_) => false,
+                })
+            {
+                self.active_interfaces.push(intf.clone());
             }
             // -- store interfaces into a vec
             self.interfaces.push(intf.clone());
         }
         // -- sort interfaces
         self.interfaces.sort_by(|a, b| a.name.cmp(&b.name));
+
+        self.resolve_active_interface();
     }
 
-    fn next_active_interface(&mut self) {
-        let mut new_index = self.active_interface_index + 1;
-        if new_index >= self.active_interfaces.len() {
-            new_index = 0;
+    /// Re-resolve the selection after the interface list was rebuilt: keep
+    /// the previously selected interface (by name) when it still exists,
+    /// otherwise clamp the index into range. Announces the selection
+    /// whenever the effectively selected interface changed — including
+    /// the first time one becomes available.
+    fn resolve_active_interface(&mut self) {
+        let previous = self.active_interface_name.take();
+        if let Some(index) = previous
+            .as_ref()
+            .and_then(|name| self.active_interfaces.iter().position(|i| &i.name == name))
+        {
+            self.active_interface_index = index;
+        } else {
+            self.active_interface_index = self
+                .active_interface_index
+                .min(self.active_interfaces.len().saturating_sub(1));
         }
-        if new_index != self.active_interface_index {
-            self.active_interface_index = new_index;
+        self.active_interface_name = self.active_interface().map(|i| i.name.clone());
+        if self.active_interface_name != previous {
             self.send_active_interface();
         }
     }
 
-    fn send_active_interface(&mut self) {
-        if !self.active_interfaces.is_empty() {
-            let tx = self.action_tx.clone().unwrap();
-            let active_interface = &self.active_interfaces[self.active_interface_index];
-            tx.send(Action::ActiveInterface(active_interface.clone()))
-                .unwrap();
+    fn active_interface(&self) -> Option<&NetworkInterface> {
+        self.active_interfaces.get(self.active_interface_index)
+    }
+
+    fn next_active_interface(&mut self) {
+        if self.active_interfaces.is_empty() {
+            return;
+        }
+        let new_index = (self.active_interface_index + 1) % self.active_interfaces.len();
+        if new_index != self.active_interface_index {
+            self.active_interface_index = new_index;
+            self.active_interface_name = self.active_interface().map(|i| i.name.clone());
+            self.send_active_interface();
+        }
+    }
+
+    fn send_active_interface(&self) {
+        if let (Some(tx), Some(active_interface)) = (&self.action_tx, self.active_interface()) {
+            let _ = tx.send(Action::ActiveInterface(active_interface.clone()));
         }
     }
 
@@ -100,19 +130,13 @@ impl Interfaces {
     }
 
     fn make_table(&mut self) -> Table<'_> {
-        let mut active_interface: Option<&NetworkInterface> = None;
-        if !self.active_interfaces.is_empty() {
-            active_interface = Some(&self.active_interfaces[self.active_interface_index]);
-        }
+        let active_interface = self.active_interface();
         let header = Row::new(vec!["", "name", "mac", "ipv4", "ipv6"])
             .style(Style::default().fg(Color::Yellow))
             .height(1);
         let mut rows = Vec::new();
         for w in &self.interfaces {
-            let mut active = String::from("");
-            if active_interface.is_some() && active_interface.unwrap() == w {
-                active = String::from("*");
-            }
+            let active = if active_interface == Some(w) { "*" } else { "" };
             let name = if cfg!(windows) {
                 w.description.clone()
             } else {
@@ -140,10 +164,7 @@ impl Interfaces {
                 .map(|ip| Span::from(ip.ip().to_string()))
                 .collect();
 
-            let mut row_height = 1;
-            if ipv4.len() > 1 {
-                row_height = ipv4.clone().len() as u16;
-            }
+            let row_height = ipv4.len().max(1) as u16;
             rows.push(
                 Row::new(vec![
                     Cell::from(Span::styled(
@@ -155,14 +176,14 @@ impl Interfaces {
                         Style::default().fg(Color::Green),
                     )),
                     Cell::from(mac),
-                    Cell::from(ipv4.clone()),
+                    Cell::from(ipv4),
                     Cell::from(vec![Line::from(ipv6)]),
                 ])
                 .height(row_height), // .bottom_margin((ipv4.len()) as u16)
             );
         }
 
-        let table = Table::new(
+        Table::new(
             rows,
             [
                 Constraint::Length(1),
@@ -187,15 +208,14 @@ impl Interfaces {
                 .border_type(DEFAULT_BORDER_STYLE)
                 .padding(Padding::new(0, 0, 1, 0)),
         )
-        .column_spacing(1);
-        table
+        .column_spacing(1)
     }
 }
 
 impl Component for Interfaces {
-    fn init(&mut self, area: Size) -> Result<()> {
+    fn init(&mut self, _area: Size) -> Result<()> {
+        // -- announces the initial selection (see resolve_active_interface)
         self.get_interfaces();
-        self.send_active_interface();
         Ok(())
     }
 

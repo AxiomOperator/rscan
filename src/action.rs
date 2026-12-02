@@ -1,15 +1,13 @@
 use chrono::{DateTime, Local};
 use pnet::datalink::NetworkInterface;
-use pnet::util::MacAddr;
-use ratatui::text::Line;
 use serde::{
-    Deserialize, Serialize,
+    Deserialize,
     de::{self, Deserializer, Visitor},
 };
-use std::{fmt, net::Ipv4Addr};
+use std::fmt;
 
 use crate::{
-    components::{packetdump::ArpPacketData, wifi_scan::WifiInfo},
+    components::{packetdump::ArpPacketData, wifi_interface::WifiConn, wifi_scan::WifiInfo},
     enums::{ExportData, PacketTypeEnum, PacketsInfoTypesEnum, TabsEnum},
     mode::Mode,
 };
@@ -40,16 +38,24 @@ pub enum Action {
     ActiveInterface(NetworkInterface),
     ArpRecieve(ArpPacketData),
     Scan(Vec<WifiInfo>),
+    /// Result of a background `iw dev <if> info` poll (`None`: no
+    /// connected WiFi interface found).
+    WifiInterfaceInfo(Option<WifiConn>),
     AppModeChange(Mode),
     ModeChange(Mode),
-    PingIp(String),
+    /// Alive host from a discovery scan, tagged with the scan generation
+    /// so results of an aborted scan can be dropped.
+    PingIp(u64, String),
     ArpRetry(String),
     HostnameUpdate(String, String),
-    CountIp,
+    /// One host of a discovery scan processed (scan generation tag).
+    CountIp(u64),
     CidrError,
     PacketDump(DateTime<Local>, PacketsInfoTypesEnum, PacketTypeEnum),
-    PortScan(usize, u16),
-    PortScanDone(usize),
+    /// Open port found for the host with this IP.
+    PortScan(String, u16),
+    /// Port scan of the host with this IP finished.
+    PortScanDone(String),
     Clear,
     Export,
     ExportData(ExportData),

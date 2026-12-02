@@ -77,6 +77,7 @@ pub enum Command {
             long,
             value_name = "SECONDS",
             default_value_t = 2,
+            value_parser = clap::value_parser!(u64).range(1..),
             help = "Per-ping timeout in seconds"
         )]
         timeout: u64,
@@ -118,6 +119,7 @@ pub enum Command {
             long,
             value_name = "SECONDS",
             default_value_t = 2,
+            value_parser = clap::value_parser!(u64).range(1..),
             help = "Per-port connect timeout in seconds"
         )]
         timeout: u64,
@@ -251,7 +253,7 @@ async fn run_ports(target: &str, ports_spec: Option<&str>, timeout: u64) -> Resu
         scope_id,
         &ports,
         POOL_SIZE,
-        Duration::from_secs(timeout.max(1)),
+        Duration::from_secs(timeout),
         None,
     )
     .await;
@@ -294,6 +296,10 @@ fn parse_cidr(target: &str) -> Result<IpCidr> {
     let (addr_part, _) = split_zone(target)?;
     if let Ok(cidr) = addr_part.parse::<IpCidr>() {
         return Ok(cidr);
+    }
+    // -- an address with host bits set ("192.168.1.5/24") means its network
+    if let Ok(inet) = addr_part.parse::<cidr::IpInet>() {
+        return Ok(inet.network());
     }
     if let Ok(ip) = addr_part.parse::<IpAddr>() {
         return Ok(IpCidr::new_host(ip));
@@ -437,6 +443,19 @@ mod tests {
             parse_cidr("2001:db8::1").unwrap(),
             IpCidr::V6("2001:db8::1/128".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn parse_cidr_normalizes_host_bits() {
+        assert_eq!(
+            parse_cidr("192.168.1.5/24").unwrap(),
+            IpCidr::V4("192.168.1.0/24".parse().unwrap())
+        );
+        assert_eq!(
+            parse_cidr("2001:db8::7/120").unwrap(),
+            IpCidr::V6("2001:db8::/120".parse().unwrap())
+        );
+        assert!(parse_cidr("192.168.1.5/33").is_err());
     }
 
     #[test]

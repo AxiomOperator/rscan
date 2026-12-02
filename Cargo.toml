@@ -4,9 +4,11 @@ version = "0.7.4"
 edition = "2024"
 description = "Network Scanner"
 license = "MIT"
-authors = ["Chleba <chlebik@gmail.com>"]
-repository = "https://github.com/Chleba/netscanner"
-homepage = "https://github.com/Chleba/netscanner"
+authors = [
+    "AxiomOperator <garrettpost2801@gmail.com>",
+    "Chleba <chlebik@gmail.com> (original netscanner author)",
+]
+repository = "https://github.com/AxiomOperator/rscan"
 
 [profile.release]
 strip = true
@@ -14,20 +16,21 @@ opt-level = "z"
 lto = true
 
 [package.metadata.deb]
-maintainer = "Dominic Orsi <dominic.orsi@gmail.com>"
-depends = "iw"
+maintainer = "AxiomOperator <garrettpost2801@gmail.com>"
+depends = "iw, libcap2-bin"
+maintainer-scripts = "debian/"
 section = "utils"
 priority = "optional"
 changelog = "debian/changelog"
 license-file = ["LICENSE", "4"]
 extended-description = """\
 Terminal Network scanner & diagnostic tool with modern TUI (terminal user interface). \n
-GitHub: https://github.com/Chleba/netscanner"""
+GitHub: https://github.com/AxiomOperator/rscan"""
 assets = [
     [
         "target/release/netscanner",
         "usr/bin/",
-        "4755",
+        "755",
     ],
     [
         "README.md",
@@ -65,15 +68,11 @@ dns-lookup = "2.0.4"
 futures = "0.3.30"
 human-panic = "2.0.1"
 ipnetwork = "0.20.0"
-itertools = "0.13.0"
 json5 = "0.4.1"
-lazy_static = "1.5.0"
 libc = "0.2.158"
 log = "0.4.22"
-mac_oui = { version = "0.4.11", features = ["with-db"] }
 pnet = "0.35.0"
 port-desc = "0.1.1"
-pretty_assertions = "1.4.0"
 rand = "0.8.5"
 ratatui = { version = "0.30.2", features = ["serde", "macros"] }
 regex = "1.10.3"
@@ -91,7 +90,9 @@ tracing = "0.1.40"
 tracing-error = "0.2.0"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter", "serde"] }
 tui-input = { version = "0.12.0", features = ["serde"] }
-tui-scrollview = "0.6.7"
+
+[dev-dependencies]
+pretty_assertions = "1.4.0"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 anyhow = "1.0.86"

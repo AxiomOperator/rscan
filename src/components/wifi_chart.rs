@@ -1,12 +1,7 @@
 use crate::components::wifi_scan::WifiInfo;
 use crate::utils::MaxSizeVec;
-use chrono::Timelike;
 use color_eyre::eyre::Result;
-use pnet::datalink::{self, NetworkInterface};
 use ratatui::{prelude::*, widgets::*};
-use std::collections::HashMap;
-use std::process::{Command, Output};
-use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::Component;
@@ -26,7 +21,6 @@ pub struct WifiDataset {
 
 pub struct WifiChart {
     action_tx: Option<UnboundedSender<Action>>,
-    last_update_time: Instant,
     wifi_datasets: Vec<WifiDataset>,
     signal_tick: [f64; 2],
     show_graph: bool,
@@ -43,7 +37,6 @@ impl WifiChart {
         Self {
             show_graph: false,
             action_tx: None,
-            last_update_time: Instant::now(),
             wifi_datasets: Vec::new(),
             signal_tick: [0.0, 40.0],
         }
@@ -55,7 +48,6 @@ impl WifiChart {
 
     fn parse_char_data(&mut self, nets: &[WifiInfo]) {
         for w in nets {
-            let seconds: f64 = w.time.second() as f64;
             if let Some(p) = self
                 .wifi_datasets
                 .iter_mut()
@@ -63,7 +55,7 @@ impl WifiChart {
             {
                 let n = &mut self.wifi_datasets[p];
                 let signal: f64 = w.signal as f64;
-                n.data.push((self.signal_tick[1], signal * -1.0));
+                n.data.push((self.signal_tick[1], -signal));
             } else {
                 self.wifi_datasets.push(WifiDataset {
                     ssid: w.ssid.clone(),
@@ -99,7 +91,7 @@ impl WifiChart {
         .map(Span::from)
         .collect();
 
-        let chart = Chart::new(datasets)
+        Chart::new(datasets)
             .block(
                 Block::default()
                     .title_top(Line::from("|WiFi signals|").yellow().right_aligned())
@@ -137,8 +129,7 @@ impl WifiChart {
                     .style(Style::default().fg(Color::Yellow)),
             )
             .legend_position(Some(LegendPosition::TopLeft))
-            .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)));
-        chart
+            .hidden_legend_constraints((Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)))
     }
 }
 

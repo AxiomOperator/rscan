@@ -19,7 +19,15 @@ pub async fn scan_wifi() -> Result<Vec<WifiEntry>> {
         let signal = w.signal_level.parse::<f32>().unwrap_or(-100.0);
         let channel = w.channel.parse::<u8>().unwrap_or(0);
 
-        if let Some(n) = entries.iter_mut().find(|item| item.ssid == w.ssid) {
+        // hidden networks share the empty SSID: keep them apart by BSSID
+        let same_network = |item: &WifiEntry| {
+            if w.ssid.is_empty() {
+                item.ssid.is_empty() && item.mac == w.mac
+            } else {
+                item.ssid == w.ssid
+            }
+        };
+        if let Some(n) = entries.iter_mut().find(|item| same_network(item)) {
             if n.signal < signal {
                 n.signal = signal;
                 n.mac = w.mac;

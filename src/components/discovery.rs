@@ -1,19 +1,18 @@
 use cidr::{IpCidr, Ipv6Cidr};
 use color_eyre::eyre::Result;
-use color_eyre::owo_colors::OwoColorize;
 
 use pnet::datalink::NetworkInterface;
-use pnet::util::MacAddr;
 
-use core::str;
 use ratatui::layout::Position;
 use ratatui::{prelude::*, widgets::*};
+#[cfg(target_os = "linux")]
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::string;
+#[cfg(not(target_os = "linux"))]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use super::Component;
@@ -33,15 +32,12 @@ use crate::{
         ping_sweep_v6, read_arp_cache, resolve_hostname, send_arp_request, vendor_for_mac,
     },
     tui::Frame,
-    utils::{cidr_size_hint, count_ipv4_net_length, get_ips4_from_cidr},
+    utils::{MAX_CIDR_HOSTS, cidr_size_hint},
 };
-use mac_oui::Oui;
-use ratatui::crossterm::event::Event;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
-static POOL_SIZE: usize = 32;
 static INPUT_SIZE: usize = 30;
 static DEFAULT_IP: &str = "192.168.1.0/24";
 const SPINNER_SYMBOLS: [&str; 6] = ["⠷", "⠯", "⠟", "⠻", "⠽", "⠾"];
@@ -115,12 +111,43 @@ fn parse_cidr_with_zone(input: &str) -> Result<(IpCidr, Option<String>), String>
     Err(format!("Invalid CIDR or IP address '{input}'"))
 }
 
+/// Index after `selected` in a list of `len` items, wrapping to the top.
+/// Shared by the discovery table and the ports list.
+pub(super) fn next_index(selected: Option<usize>, len: usize) -> usize {
+    match selected {
+        Some(index) if index + 1 < len => index + 1,
+        _ => 0,
+    }
+}
+
+/// Index before `selected` in a list of `len` items, wrapping to the
+/// bottom. Shared by the discovery table and the ports list.
+pub(super) fn previous_index(selected: Option<usize>, len: usize) -> usize {
+    match selected {
+        Some(0) => len.saturating_sub(1),
+        Some(index) => index - 1,
+        None => 0,
+    }
+}
+
+/// Error message when a v4 range is too large to enumerate (`None` when
+/// the range is acceptable). v6 ranges beyond the cap use neighbor
+/// discovery instead and are always accepted.
+fn oversized_cidr_error(cidr: IpCidr) -> Option<String> {
+    match cidr {
+        IpCidr::V4(_) if cidr_size_hint(cidr).is_none_or(|hosts| hosts > MAX_CIDR_HOSTS as u64) => {
+            Some(format!("Range exceeds {MAX_CIDR_HOSTS} hosts"))
+        }
+        _ => None,
+    }
+}
+
 /// Sort scanned rows by IP — std `Ord` orders IPv4 before IPv6 and
 /// numerically within a family, so mixed tables stay grouped.
 fn sort_scanned_ips(ips: &mut [ScannedIp]) {
     ips.sort_by(|a, b| {
-        let a_ip: IpAddr = a.ip.parse::<IpAddr>().unwrap();
-        let b_ip: IpAddr = b.ip.parse::<IpAddr>().unwrap();
+        let a_ip = a.ip.parse::<IpAddr>().ok();
+        let b_ip = b.ip.parse::<IpAddr>().ok();
         a_ip.cmp(&b_ip)
     });
 }
@@ -150,7 +177,10 @@ pub struct Discovery {
     active_interface: Option<NetworkInterface>,
     action_tx: Option<UnboundedSender<Action>>,
     scanned_ips: Vec<ScannedIp>,
-    ip_num: i32,
+    ip_num: u64,
+    /// Generation of the current scan; `PingIp` / `CountIp` carrying a
+    /// different id come from an aborted scan and are dropped.
+    scan_id: u64,
     input: Input,
     cidr: Option<IpCidr>,
     /// `%interface` zone parsed from the input — selects the interface a
@@ -181,7 +211,7 @@ pub struct Discovery {
     is_scanning: bool,
     mode: Mode,
     task: JoinHandle<()>,
-    oui: Option<Oui>,
+    oui: Option<&'static crate::scan_core::oui::OuiDb>,
     table_state: TableState,
     scrollbar_state: ScrollbarState,
     spinner_index: usize,
@@ -202,6 +232,7 @@ impl Discovery {
             action_tx: None,
             scanned_ips: Vec::new(),
             ip_num: 0,
+            scan_id: 0,
             input: Input::default().with_value(String::from(DEFAULT_IP)),
             cidr: None,
             v6_zone: None,
@@ -233,6 +264,12 @@ impl Discovery {
     fn set_cidr(&mut self, cidr_str: String, scan: bool) {
         match parse_cidr_with_zone(&cidr_str) {
             Ok((ip_cidr, zone)) => {
+                // -- refuse instead of building millions of ping futures
+                if let Some(message) = oversized_cidr_error(ip_cidr) {
+                    self.cidr = None;
+                    self.scan_error = Some(message);
+                    return;
+                }
                 self.cidr = Some(ip_cidr);
                 self.v6_zone = zone;
                 if scan {
@@ -241,7 +278,7 @@ impl Discovery {
             }
             Err(_) => {
                 if let Some(tx) = &self.action_tx {
-                    tx.clone().send(Action::CidrError).unwrap();
+                    let _ = tx.send(Action::CidrError);
                 }
             }
         }
@@ -252,95 +289,53 @@ impl Discovery {
         self.ip_num = 0;
     }
 
-    // fn scan(&mut self) {
-    //     self.reset_scan();
-
-    //     if let Some(cidr) = self.cidr {
-    //         self.is_scanning = true;
-    //         let tx = self.action_tx.as_ref().unwrap().clone();
-    //         self.task = tokio::spawn(async move {
-    //             let ips = get_ips4_from_cidr(cidr);
-    //             let chunks: Vec<_> = ips.chunks(POOL_SIZE).collect();
-    //             for chunk in chunks {
-    //                 let tasks: Vec<_> = chunk
-    //                     .iter()
-    //                     .map(|&ip| {
-    //                         let tx = tx.clone();
-    //                         let closure = || async move {
-    //                             let client =
-    //                                 Client::new(&Config::default()).expect("Cannot create client");
-    //                             let payload = [0; 56];
-    //                             let mut pinger = client
-    //                                 .pinger(IpAddr::V4(ip), PingIdentifier(random()))
-    //                                 .await;
-    //                             pinger.timeout(Duration::from_secs(2));
-
-    //                             match pinger.ping(PingSequence(2), &payload).await {
-    //                                 Ok((IcmpPacket::V4(packet), dur)) => {
-    //                                     tx.send(Action::PingIp(packet.get_real_dest().to_string()))
-    //                                         .unwrap_or_default();
-    //                                     tx.send(Action::CountIp).unwrap_or_default();
-    //                                 }
-    //                                 Ok(_) => {
-    //                                     tx.send(Action::CountIp).unwrap_or_default();
-    //                                 }
-    //                                 Err(_) => {
-    //                                     tx.send(Action::CountIp).unwrap_or_default();
-    //                                 }
-    //                             }
-    //                         };
-    //                         task::spawn(closure())
-    //                     })
-    //                     .collect();
-
-    //                 let _ = join_all(tasks).await;
-    //             }
-    //         });
-    //     };
-    // }
+    /// Stop the running scan (if any) and clear all scanning state: aborts
+    /// the task, bumps the scan generation so already-queued `PingIp` /
+    /// `CountIp` actions of the old scan are dropped, and swaps in a fresh
+    /// v6 overlay so an old task still holding the previous one cannot
+    /// leak rows or completion into the next scan.
+    fn cancel_scan(&mut self) {
+        self.task.abort();
+        self.scan_id = self.scan_id.wrapping_add(1);
+        self.is_scanning = false;
+        self.scan_overlay = Arc::new(Mutex::new(ScanOverlay::default()));
+        #[cfg(target_os = "linux")]
+        self.stop_v6_listener();
+        self.scan_status = None;
+    }
 
     fn scan(&mut self) {
         self.reset_scan();
-
-        // Abort any previously running scan task to prevent stale tasks from
-        // sending actions after a new scan starts.
-        if !self.task.is_finished() {
-            self.task.abort();
-        }
-
-        // -- fresh v6 overlay and no lingering NS/NA listener from an
-        // aborted v6 scan; clear stale inline errors / status labels
-        *self.scan_overlay.lock().unwrap() = ScanOverlay::default();
-        #[cfg(target_os = "linux")]
-        self.stop_v6_listener();
+        self.cancel_scan();
         self.scan_error = None;
-        self.scan_status = None;
 
-        let Some(cidr) = self.cidr.clone() else {
+        let Some(cidr) = self.cidr else {
+            return;
+        };
+        let Some(tx) = self.action_tx.clone() else {
             return;
         };
         match cidr {
             IpCidr::V4(cidr) => {
                 self.is_scanning = true;
-
-                let tx = self.action_tx.clone().unwrap();
+                let scan_id = self.scan_id;
 
                 // -- ping sweep now lives in scan_core::discovery; the component
                 // just translates core events into actions.
                 self.task = tokio::spawn(async move {
                     let on_event = move |event: PingEvent| match event {
                         PingEvent::Alive(ip) => {
-                            let _ = tx.send(Action::PingIp(ip.to_string()));
-                            let _ = tx.send(Action::CountIp);
+                            let _ = tx.send(Action::PingIp(scan_id, ip.to_string()));
+                            let _ = tx.send(Action::CountIp(scan_id));
                         }
                         PingEvent::Done => {
-                            let _ = tx.send(Action::CountIp);
+                            let _ = tx.send(Action::CountIp(scan_id));
                         }
                     };
                     let _ = ping_sweep(&cidr, Duration::from_secs(2), on_event).await;
                 });
             }
-            IpCidr::V6(cidr) => self.scan_v6(cidr),
+            IpCidr::V6(cidr) => self.scan_v6(cidr, tx),
         };
     }
 
@@ -351,11 +346,7 @@ impl Discovery {
     /// wins for the v6 scan). The chosen interface must have an IPv6
     /// address — otherwise the scan is skipped with an inline error
     /// (`Action::Error` quits the app, so it is never used here).
-    fn scan_v6(&mut self, cidr: Ipv6Cidr) {
-        // -- clear stale scanning state from an aborted previous scan; the
-        // flag goes back on only once validation passed and the task runs
-        self.is_scanning = false;
-
+    fn scan_v6(&mut self, cidr: Ipv6Cidr, tx: UnboundedSender<Action>) {
         let interface = match self.v6_zone.as_deref() {
             Some(zone_name) => {
                 match pnet::datalink::interfaces()
@@ -396,7 +387,6 @@ impl Discovery {
 
         self.is_scanning = true;
         let overlay = self.scan_overlay.clone();
-        let tx = self.action_tx.clone().unwrap();
 
         match v6_scan_mode(&cidr) {
             V6ScanMode::Enumerated => self.spawn_v6_enumerated(cidr, interface, overlay, tx),
@@ -422,12 +412,13 @@ impl Discovery {
         overlay: Arc<Mutex<ScanOverlay>>,
         tx: UnboundedSender<Action>,
     ) {
+        let scan_id = self.scan_id;
         self.task = tokio::spawn(async move {
             #[cfg(target_os = "linux")]
             let interface_for_events = interface.clone();
             let on_event = move |event: PingEvent| match event {
                 PingEvent::Alive(IpAddr::V6(ip)) => {
-                    let _ = tx.send(Action::PingIp(ip.to_string()));
+                    let _ = tx.send(Action::PingIp(scan_id, ip.to_string()));
                     // -- ND-solicit the alive host so its MAC shows up in
                     // the NS/NA capture during the settle window
                     #[cfg(target_os = "linux")]
@@ -437,7 +428,7 @@ impl Discovery {
                 }
                 PingEvent::Alive(IpAddr::V4(_)) => {}
                 PingEvent::Done => {
-                    let _ = tx.send(Action::CountIp);
+                    let _ = tx.send(Action::CountIp(scan_id));
                 }
             };
             // other errors keep the degraded behavior: the scan
@@ -524,21 +515,18 @@ impl Discovery {
 
     fn process_mac(&mut self, arp_data: ArpPacketData) {
         // Only accept ARP responses (not requests)
-        if arp_data.operation == pnet::packet::arp::ArpOperations::Reply {
-            if let Some(n) = self
+        if arp_data.operation == pnet::packet::arp::ArpOperations::Reply
+            && let Some(n) = self
                 .scanned_ips
                 .iter_mut()
                 .find(|item| item.ip == arp_data.sender_ip.to_string())
-            {
-                n.mac = arp_data.sender_mac.to_string();
+        {
+            n.mac = arp_data.sender_mac.to_string();
 
-                if let Some(oui) = &self.oui {
-                    let oui_res = oui.lookup_by_mac(&n.mac);
-                    if let Ok(Some(oui_res)) = oui_res {
-                        let cn = oui_res.company_name.clone();
-                        n.vendor = cn;
-                    }
-                }
+            if let Some(oui) = &self.oui
+                && let Some(vendor) = oui.lookup(&n.mac)
+            {
+                n.vendor = vendor.to_string();
             }
         }
     }
@@ -552,12 +540,10 @@ impl Discovery {
                 if n.mac.is_empty() {
                     n.mac = hw_addr_str;
 
-                    if let Some(oui) = &self.oui {
-                        let oui_res = oui.lookup_by_mac(&n.mac);
-                        if let Ok(Some(oui_res)) = oui_res {
-                            let cn = oui_res.company_name.clone();
-                            n.vendor = cn;
-                        }
+                    if let Some(oui) = &self.oui
+                        && let Some(vendor) = oui.lookup(&n.mac)
+                    {
+                        n.vendor = vendor.to_string();
                     }
                 }
             }
@@ -567,13 +553,13 @@ impl Discovery {
     /// Send ARP request for a specific IP and schedule retries if no response
     fn send_arp_with_retry(&mut self, ip: &str) {
         // Send another ARP request (blocking I/O — run on dedicated thread)
-        if let Ok(ipv4) = ip.parse::<Ipv4Addr>() {
-            if let Some(intf) = &self.active_interface {
-                let intf_clone = intf.clone();
-                tokio::task::spawn_blocking(move || {
-                    send_arp_request(&intf_clone, ipv4);
-                });
-            }
+        if let Ok(ipv4) = ip.parse::<Ipv4Addr>()
+            && let Some(intf) = &self.active_interface
+        {
+            let intf_clone = intf.clone();
+            tokio::task::spawn_blocking(move || {
+                send_arp_request(&intf_clone, ipv4);
+            });
         }
         // Try reading from kernel ARP cache as fallback
         self.try_arp_cache();
@@ -584,41 +570,26 @@ impl Discovery {
         self.send_arp_with_retry(ip);
 
         // Schedule retries at 1s, 2s, 3s if no ARP response received
-        let ip_clone = ip.to_string();
-        let tx = self.action_tx.clone();
+        let Some(tx) = self.action_tx.clone() else {
+            return;
+        };
 
         for delay_secs in [1u64, 2, 3] {
             let tx = tx.clone();
-            let ip = ip_clone.clone();
+            let ip = ip.to_string();
             let delay = Duration::from_secs(delay_secs);
 
-            let tx_inner = tx.clone().unwrap();
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
-                let _ = tx_inner.send(Action::ArpRetry(ip));
+                let _ = tx.send(Action::ArpRetry(ip));
             });
         }
-    }
-
-    fn process_hostname_retry(&self, ip: String) {
-        let tx = self.action_tx.as_ref().unwrap().clone();
-
-        // Spawn a delayed retry task for reverse DNS lookup. The resolver
-        // runs blocking syscalls on a dedicated thread internally.
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let hip: IpAddr = ip.parse().unwrap();
-            if let Some(host) = resolve_hostname(hip).await {
-                let _ = tx.send(Action::HostnameUpdate(ip, host));
-            }
-        });
     }
 
     /// Vendor company name for a MAC via the loaded OUI database (empty
     /// when unknown or no database).
     fn vendor_for(&self, mac: &str) -> String {
         self.oui
-            .as_ref()
             .and_then(|oui| vendor_for_mac(oui, mac))
             .unwrap_or_default()
     }
@@ -747,19 +718,17 @@ impl Discovery {
         // Do the initial DNS lookup asynchronously. The IP is added
         // immediately with empty hostname; the retry mechanism will fill it
         // in ~3s later. This avoids blocking the event loop.
-        let tx = self.action_tx.as_ref().unwrap().clone();
-        let ip_clone = ip.to_string();
-        tokio::spawn(async move {
-            let hip: IpAddr = ip_clone.parse().unwrap();
-            if let Some(host) = resolve_hostname(hip).await {
-                let _ = tx.send(Action::HostnameUpdate(ip_clone, host));
-            }
-        });
+        if let (Some(tx), Ok(hip)) = (self.action_tx.clone(), ip.parse::<IpAddr>()) {
+            let ip_clone = ip.to_string();
+            tokio::spawn(async move {
+                if let Some(host) = resolve_hostname(hip).await {
+                    let _ = tx.send(Action::HostnameUpdate(ip_clone, host));
+                }
+            });
+        }
 
         // Add the IP immediately (hostname will be filled in by the async DNS lookup above)
-        if let Some(n) = self.scanned_ips.iter_mut().find(|item| item.ip == ip) {
-            n.ip = ip.to_string();
-        } else {
+        if !self.scanned_ips.iter().any(|item| item.ip == ip) {
             self.scanned_ips.push(ScannedIp {
                 ip: ip.to_string(),
                 mac: String::new(),
@@ -785,43 +754,11 @@ impl Discovery {
     }
 
     fn set_scrollbar_height(&mut self) {
-        let mut ip_len = 0;
-        if !self.scanned_ips.is_empty() {
-            ip_len = self.scanned_ips.len() - 1;
-        }
+        let ip_len = self.scanned_ips.len().saturating_sub(1);
         self.scrollbar_state = self.scrollbar_state.content_length(ip_len);
     }
 
-    fn previous_in_table(&mut self) {
-        let index = match self.table_state.selected() {
-            Some(index) => {
-                if index == 0 {
-                    if self.scanned_ips.is_empty() {
-                        0
-                    } else {
-                        self.scanned_ips.len() - 1
-                    }
-                } else {
-                    index - 1
-                }
-            }
-            None => 0,
-        };
-        self.table_state.select(Some(index));
-        self.scrollbar_state = self.scrollbar_state.position(index);
-    }
-
-    fn next_in_table(&mut self) {
-        let index = match self.table_state.selected() {
-            Some(index) => {
-                let mut s_ip_len = 0;
-                if !self.scanned_ips.is_empty() {
-                    s_ip_len = self.scanned_ips.len() - 1;
-                }
-                if index >= s_ip_len { 0 } else { index + 1 }
-            }
-            None => 0,
-        };
+    fn select_in_table(&mut self, index: usize) {
         self.table_state.select(Some(index));
         self.scrollbar_state = self.scrollbar_state.position(index);
     }
@@ -829,7 +766,7 @@ impl Discovery {
     fn make_table<'a>(
         scanned_ips: &'a Vec<ScannedIp>,
         cidr: Option<IpCidr>,
-        ip_num: i32,
+        ip_num: u64,
         is_scanning: bool,
         scan_status: Option<&'a str>,
     ) -> Table<'a> {
@@ -838,13 +775,9 @@ impl Discovery {
             .top_margin(1)
             .bottom_margin(1);
         let mut rows = Vec::new();
-        let cidr_length: u64 = match cidr {
-            Some(IpCidr::V4(c)) => count_ipv4_net_length(c.network_length() as u32) as u64,
-            // v6: host-count hint (None for huge prefixes — ND mode shows
-            // the status label instead of a counter)
-            Some(IpCidr::V6(c)) => cidr_size_hint(IpCidr::V6(c)).unwrap_or(0),
-            None => 0,
-        };
+        // -- host-count hint (None for huge v6 prefixes — ND mode shows the
+        // status label instead of a counter)
+        let cidr_length: u64 = cidr.and_then(cidr_size_hint).unwrap_or(0);
 
         for sip in scanned_ips {
             let ip = &sip.ip;
@@ -873,7 +806,7 @@ impl Discovery {
             if let Some(status) = scan_status {
                 // neighbor-discovery mode has no per-host progress — show
                 // what the scan is doing instead so it doesn't look hung
-                scan_title.push(format!("{status}").red());
+                scan_title.push(status.red());
             } else {
                 scan_title.push(format!("{}", ip_num).red());
                 scan_title.push(format!("/{}", cidr_length).green());
@@ -881,7 +814,7 @@ impl Discovery {
             scan_title.push(")".yellow());
         }
 
-        let table = Table::new(
+        Table::new(
             rows,
             [
                 Constraint::Length(16),
@@ -921,21 +854,19 @@ impl Discovery {
                 .border_type(DEFAULT_BORDER_STYLE),
         )
         .highlight_symbol(String::from(char::from_u32(0x25b6).unwrap_or('>')).red())
-        .column_spacing(1);
-        table
+        .column_spacing(1)
     }
 
     pub fn make_scrollbar<'a>() -> Scrollbar<'a> {
-        let scrollbar = Scrollbar::default()
+        Scrollbar::default()
             .orientation(ScrollbarOrientation::VerticalRight)
             .style(Style::default().fg(Color::Rgb(100, 100, 100)))
             .begin_symbol(None)
-            .end_symbol(None);
-        scrollbar
+            .end_symbol(None)
     }
 
     fn make_input(&self, scroll: usize) -> Paragraph<'_> {
-        let input = Paragraph::new(self.input.value())
+        Paragraph::new(self.input.value())
             .style(Style::default().fg(Color::Green))
             .scroll((0, scroll as u16))
             .block(
@@ -975,20 +906,18 @@ impl Discovery {
                         ])
                         .left_aligned(),
                     ),
-            );
-        input
+            )
     }
 
     fn make_error<'a>(&self, message: &'a str) -> Paragraph<'a> {
-        let error = Paragraph::new(message)
+        Paragraph::new(message)
             .style(Style::default().fg(Color::Red))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Double)
                     .border_style(Style::default().fg(Color::Red)),
-            );
-        error
+            )
     }
 
     fn make_spinner(&self) -> Span<'_> {
@@ -1001,7 +930,7 @@ impl Discovery {
 }
 
 impl Component for Discovery {
-    fn init(&mut self, area: Size) -> Result<()> {
+    fn init(&mut self, _area: Size) -> Result<()> {
         if self.cidr.is_none() {
             self.set_cidr(String::from(DEFAULT_IP), false);
         }
@@ -1025,9 +954,7 @@ impl Component for Discovery {
                 Mode::Normal => return Ok(None),
                 Mode::Input => match key.code {
                     KeyCode::Enter => {
-                        if let Some(sender) = &self.action_tx {
-                            self.set_cidr(self.input.value().to_string(), true);
-                        }
+                        self.set_cidr(self.input.value().to_string(), true);
                         Action::ModeChange(Mode::Normal)
                     }
                     _ => {
@@ -1044,23 +971,23 @@ impl Component for Discovery {
     }
 
     fn update(&mut self, action: Action) -> Result<Option<Action>> {
-        if self.is_scanning {
-            if let Action::Tick = action {
-                let mut s_index = self.spinner_index + 1;
-                s_index %= SPINNER_SYMBOLS.len() - 1;
-                self.spinner_index = s_index;
-            }
+        if self.is_scanning
+            && let Action::Tick = action
+        {
+            self.spinner_index = (self.spinner_index + 1) % SPINNER_SYMBOLS.len();
         }
 
-        // -- custom actions
-        if let Action::PingIp(ref ip) = action {
+        // -- custom actions (results of an aborted scan are dropped)
+        if let Action::PingIp(scan_id, ref ip) = action
+            && scan_id == self.scan_id
+        {
             self.process_ip(ip);
         }
         // -- hostname retry update
-        if let Action::HostnameUpdate(ref ip, ref host) = action {
-            if let Some(n) = self.scanned_ips.iter_mut().find(|item| item.ip == *ip) {
-                n.hostname = host.clone();
-            }
+        if let Action::HostnameUpdate(ref ip, ref host) = action
+            && let Some(n) = self.scanned_ips.iter_mut().find(|item| item.ip == *ip)
+        {
+            n.hostname = host.clone();
         }
         // -- v6 scan task → component bridge: discovered rows, MAC fills
         // and completion arrive through the overlay (the fixed Action set
@@ -1070,19 +997,18 @@ impl Component for Discovery {
         }
 
         // -- count IPs
-        if let Action::CountIp = action {
+        if let Action::CountIp(scan_id) = action
+            && scan_id == self.scan_id
+        {
             self.ip_num += 1;
 
-            // -- expected total for the progress display. v4 keeps the
-            // prefix-length formula; for v6 `count_ipv4_net_length`
-            // overflows on short prefixes and completion is task-controlled
-            // via the scan overlay anyway, so the sentinel just keeps the
-            // equality check from firing.
+            // -- expected total for the progress display. v4 uses the host
+            // count of the range; v6 completion is task-controlled via the
+            // scan overlay, so the sentinel just keeps the equality check
+            // from firing.
             let ip_count = match self.cidr {
-                Some(cidr) => match cidr {
-                    IpCidr::V4(cidr) => count_ipv4_net_length(cidr.network_length() as u32) as i32,
-                    IpCidr::V6(_) => i32::MAX,
-                },
+                Some(cidr @ IpCidr::V4(_)) => cidr_size_hint(cidr).unwrap_or(u64::MAX),
+                Some(IpCidr::V6(_)) => u64::MAX,
                 None => 0,
             };
 
@@ -1104,61 +1030,65 @@ impl Component for Discovery {
             self.send_arp_with_retry(ip);
         }
         // -- Scan CIDR
-        if let Action::ScanCidr = action {
-            if self.active_interface.is_some()
-                && !self.is_scanning
-                && self.active_tab == TabsEnum::Discovery
-            {
-                self.scan();
-            }
+        if let Action::ScanCidr = action
+            && self.active_interface.is_some()
+            && !self.is_scanning
+            && self.active_tab == TabsEnum::Discovery
+        {
+            self.scan();
         }
         // -- active interface
         if let Action::ActiveInterface(ref interface) = action {
             let intf = interface.clone();
-            // -- update subnet input and clear old scan results when switching interfaces
+            // -- stop the running scan (its results belong to the old
+            // interface), then update subnet input and clear old results
+            self.cancel_scan();
+            self.scan_error = None;
             self.set_active_subnet(&intf);
             self.reset_scan();
+            self.set_scrollbar_height();
             self.active_interface = Some(intf);
         }
 
         if self.active_tab == TabsEnum::Discovery {
             // -- prev & next select item in table
             if let Action::Down = action {
-                self.next_in_table();
+                self.select_in_table(next_index(
+                    self.table_state.selected(),
+                    self.scanned_ips.len(),
+                ));
             }
             if let Action::Up = action {
-                self.previous_in_table();
+                self.select_in_table(previous_index(
+                    self.table_state.selected(),
+                    self.scanned_ips.len(),
+                ));
             }
 
             // -- MODE CHANGE
             if let Action::ModeChange(mode) = action {
                 // -- when scanning don't switch to input mode
                 if self.is_scanning && mode == Mode::Input {
-                    self.action_tx
-                        .clone()
-                        .unwrap()
-                        .send(Action::ModeChange(Mode::Normal))
-                        .unwrap();
+                    if let Some(tx) = &self.action_tx {
+                        let _ = tx.send(Action::ModeChange(Mode::Normal));
+                    }
                     return Ok(None);
                 }
 
                 if mode == Mode::Input {
-                    // self.input.reset();
                     self.cidr_error = false;
                     self.scan_error = None;
                 }
-                self.action_tx
-                    .clone()
-                    .unwrap()
-                    .send(Action::AppModeChange(mode))
-                    .unwrap();
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(Action::AppModeChange(mode));
+                }
                 self.mode = mode;
             }
         }
 
         // -- tab change
         if let Action::TabChange(tab) = action {
-            self.tab_changed(tab).unwrap();
+            self.tab_changed(tab)?;
         }
 
         Ok(None)
@@ -1176,7 +1106,7 @@ impl Component for Discovery {
             // -- TABLE
             let mut table_rect = layout.bottom;
             table_rect.y += 1;
-            table_rect.height -= 1;
+            table_rect.height = table_rect.height.saturating_sub(1);
 
             let table = Self::make_table(
                 &self.scanned_ips,
@@ -1191,7 +1121,7 @@ impl Component for Discovery {
             let scrollbar = Self::make_scrollbar();
             let mut scroll_rect = table_rect;
             scroll_rect.y += 3;
-            scroll_rect.height -= 3;
+            scroll_rect.height = scroll_rect.height.saturating_sub(3);
             f.render_stateful_widget(
                 scrollbar,
                 scroll_rect.inner(Margin {
@@ -1220,7 +1150,7 @@ impl Component for Discovery {
             // -- INPUT
             let input_size: u16 = INPUT_SIZE as u16;
             let input_rect = Rect::new(
-                table_rect.width - (input_size + 1),
+                table_rect.width.saturating_sub(input_size + 1),
                 table_rect.y + 1,
                 input_size,
                 3,

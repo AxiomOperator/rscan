@@ -1,7 +1,3 @@
-#![allow(dead_code)]
-#![allow(unused_imports)]
-#![allow(unused_variables)]
-
 pub mod action;
 pub mod app;
 pub mod cli;
@@ -12,6 +8,7 @@ pub mod enums;
 pub mod layout;
 pub mod mdns;
 pub mod mode;
+pub mod privs;
 pub mod scan_core;
 pub mod tui;
 pub mod utils;
@@ -23,7 +20,7 @@ use color_eyre::eyre::Result;
 
 use crate::{
     app::App,
-    utils::{initialize_logging, initialize_panic_handler, version},
+    utils::{initialize_logging, initialize_panic_handler},
 };
 
 async fn tokio_main() -> Result<()> {
@@ -45,9 +42,18 @@ async fn tokio_main() -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    if let Err(e) = tokio_main().await {
+fn main() -> Result<()> {
+    // -- before any thread exists: a setuid run must not trust the caller's
+    // PATH or file-location variables
+    privs::sanitize_environment();
+    // -- a setcap install: let `iw` inherit the network capabilities
+    #[cfg(target_os = "linux")]
+    privs::caps::raise_ambient_net_caps();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    if let Err(e) = runtime.block_on(tokio_main()) {
         eprintln!("{} error: Something went wrong", env!("CARGO_PKG_NAME"));
         Err(e)
     } else {
