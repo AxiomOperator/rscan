@@ -316,7 +316,15 @@ pub fn wifi_csv_rows(networks: &[WifiEntry]) -> Vec<Vec<String>> {
         .collect()
 }
 
-pub const INTERFACES_CSV_HEADER: &[&str] = &["name", "mac", "ipv4", "ipv6", "is_up", "is_active"];
+pub const INTERFACES_CSV_HEADER: &[&str] = &[
+    "name",
+    "mac",
+    "ipv4",
+    "ipv6",
+    "is_up",
+    "is_active",
+    "is_default",
+];
 
 pub fn interfaces_csv_rows(interfaces: &[InterfaceEntry]) -> Vec<Vec<String>> {
     interfaces
@@ -329,6 +337,7 @@ pub fn interfaces_csv_rows(interfaces: &[InterfaceEntry]) -> Vec<Vec<String>> {
                 i.ipv6.clone().unwrap_or_default(),
                 i.is_up.to_string(),
                 i.is_active.to_string(),
+                i.is_default.to_string(),
             ]
         })
         .collect()
@@ -436,7 +445,9 @@ pub fn print_interfaces_table(w: &mut dyn Write, interfaces: &[InterfaceEntry]) 
         "NAME", "IPV4", "IPV6", "MAC"
     )?;
     for i in interfaces {
-        let state = if i.is_active {
+        let state = if i.is_default {
+            "default"
+        } else if i.is_active {
             "active"
         } else if i.is_up {
             "up"

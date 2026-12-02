@@ -2,7 +2,6 @@ use pnet::{
     datalink::{self, NetworkInterface},
     util::MacAddr,
 };
-use std::net::IpAddr;
 use std::time::Instant;
 
 use color_eyre::eyre::Result;
@@ -51,23 +50,9 @@ impl Interfaces {
         self.interfaces.clear();
         self.active_interfaces.clear();
 
-        let interfaces = datalink::interfaces();
-        for intf in &interfaces {
-            // -- get active interface with non-local IP
-            // (Windows doesn't have the is_up() method)
-            if (cfg!(windows) || intf.is_up())
-                && intf.ips.iter().any(|ip| match ip.ip() {
-                    IpAddr::V4(ipv4) => {
-                        ipv4.is_private() && !ipv4.is_loopback() && !ipv4.is_unspecified()
-                    }
-                    IpAddr::V6(_) => false,
-                })
-            {
-                self.active_interfaces.push(intf.clone());
-            }
-            // -- store interfaces into a vec
-            self.interfaces.push(intf.clone());
-        }
+        // -- usable interfaces, default-route interface first (shared with the CLI)
+        self.active_interfaces = crate::scan_core::interfaces::active_interfaces();
+        self.interfaces = datalink::interfaces();
         // -- sort interfaces
         self.interfaces.sort_by(|a, b| a.name.cmp(&b.name));
 

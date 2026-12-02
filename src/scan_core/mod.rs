@@ -117,5 +117,10 @@ pub struct InterfaceEntry {
     /// stays 1.
     pub ipv6: Option<String>,
     pub is_up: bool,
+    /// Running, with a usable IPv4 (any non-loopback, non-link-local
+    /// address) or a global/unique-local IPv6 address.
     pub is_active: bool,
+    /// The interface scans and capture use by default: the active one
+    /// carrying the best default route. Additive JSON field.
+    pub is_default: bool,
 }
