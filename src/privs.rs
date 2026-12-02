@@ -16,6 +16,7 @@
 //!   network capabilities (no root at all) while `iw` still works.
 
 use std::io;
+use std::path::PathBuf;
 
 /// `PATH` for child processes when running with elevated privileges.
 pub const SAFE_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -258,6 +259,40 @@ pub fn invoking_user() -> Option<Identity> {
 #[cfg(not(unix))]
 pub fn invoking_user() -> Option<Identity> {
     None
+}
+
+/// Home directory of the user who started netscanner: the real user of a
+/// setuid run or the `sudo` caller (from the password database), otherwise
+/// `$HOME` (`%USERPROFILE%` on Windows).
+pub fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    if let Some(identity) = invoking_user() {
+        return home_of_uid(identity.uid);
+    }
+    #[cfg(windows)]
+    let var = "USERPROFILE";
+    #[cfg(not(windows))]
+    let var = "HOME";
+    std::env::var_os(var).map(PathBuf::from)
+}
+
+#[cfg(unix)]
+fn home_of_uid(uid: u32) -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: getpwuid_r writes into `passwd`/`buf`, which outlive the call;
+    // `pw_dir` points into `buf` and is copied out before `buf` is dropped.
+    let rc =
+        unsafe { libc::getpwuid_r(uid, &mut passwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc != 0 || result.is_null() || passwd.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { CStr::from_ptr(passwd.pw_dir) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
 }
 
 /// Run file I/O as the invoking user (see [`invoking_user`]), so a setuid

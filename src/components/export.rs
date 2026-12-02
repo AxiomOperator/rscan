@@ -29,40 +29,6 @@ impl Default for Export {
     }
 }
 
-/// Home directory of the user who started netscanner: the real user of a
-/// setuid run or the `sudo` caller (from the password database), otherwise
-/// `$HOME` (`%USERPROFILE%` on Windows).
-fn user_home_dir() -> Option<PathBuf> {
-    #[cfg(unix)]
-    if let Some(identity) = crate::privs::invoking_user() {
-        return home_of_uid(identity.uid);
-    }
-    #[cfg(windows)]
-    let var = "USERPROFILE";
-    #[cfg(not(windows))]
-    let var = "HOME";
-    std::env::var_os(var).map(PathBuf::from)
-}
-
-#[cfg(unix)]
-fn home_of_uid(uid: u32) -> Option<PathBuf> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0 as libc::c_char; 16 * 1024];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: getpwuid_r writes into `passwd`/`buf`, which outlive the call;
-    // `pw_dir` points into `buf` and is copied out before `buf` is dropped.
-    let rc =
-        unsafe { libc::getpwuid_r(uid, &mut passwd, buf.as_mut_ptr(), buf.len(), &mut result) };
-    if rc != 0 || result.is_null() || passwd.pw_dir.is_null() {
-        return None;
-    }
-    let dir = unsafe { CStr::from_ptr(passwd.pw_dir) };
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
-}
-
 /// Create `<dir>/<stem>.<timestamp>.csv` without ever replacing an existing
 /// file or following a symlink; a numeric suffix keeps two exports in the
 /// same second apart.
@@ -134,7 +100,7 @@ impl Export {
     /// Write every export file into `~/.netscanner` as the invoking user
     /// (never as root on behalf of a setuid caller). Returns the directory.
     fn export(&self, data: crate::enums::ExportData) -> io::Result<PathBuf> {
-        let home = user_home_dir().ok_or_else(|| {
+        let home = crate::privs::user_home_dir().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "cannot determine the home directory",

@@ -75,6 +75,17 @@ sudo setcap cap_net_raw,cap_net_admin+ep "$(command -v netscanner)"
 - Avoid setuid-root installs (`chmod u+s`). They still work and are hardened (environment reduced to an allowlist with a fixed `PATH`, `NETSCANNER_DATA`/`NETSCANNER_CONFIG` ignored, `iw`/`ip` run from system directories only, log/config/export files accessed with the invoking user's permissions; off Linux, file access is refused), but capabilities grant far less.
 - Exports go to `~/.netscanner` of the user who started `netscanner` (the `sudo` caller when run via `sudo`). Existing files are never overwritten.
 
+## Local development
+`scripts/dev.sh` builds and runs netscanner with the privileges it needs (`scripts/dev.sh --help`):
+```
+scripts/dev.sh run                                   # TUI via sudo
+scripts/dev.sh -m caps run                           # TUI as yourself with setcap'd copy (like the .deb)
+scripts/dev.sh -m sandbox run -- scan 127.0.0.1 --interface lo --json   # rootless, loopback-only namespace
+scripts/dev.sh -r run -- scan 192.168.1.0/24         # release build
+scripts/dev.sh check                                 # fmt, clippy -D warnings, tests (as CI)
+scripts/dev.sh deb                                   # release .deb (needs cargo-deb)
+```
+
 ## Install on `Arch Linux`
 ```
 pacman -S netscanner

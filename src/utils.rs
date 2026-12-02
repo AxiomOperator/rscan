@@ -160,8 +160,19 @@ pub fn initialize_panic_handler() -> Result<()> {
             error!("Unable to exit Terminal: {:?}", r);
         }
 
-        #[cfg(not(debug_assertions))]
-        {
+        let report = format!("{}", panic_hook.panic_report(panic_info));
+        log::error!("Error: {}", strip_ansi_escapes::strip_str(&report));
+
+        // `cfg!` rather than `#[cfg]`: both panic reporters stay referenced
+        // in every profile (no unused-dependency warnings)
+        if cfg!(debug_assertions) {
+            // Better Panic stacktrace that is only enabled when debugging.
+            better_panic::Settings::auto()
+                .most_recent_first(false)
+                .lineno_suffix(true)
+                .verbosity(better_panic::Verbosity::Full)
+                .create_panic_handler()(panic_info);
+        } else {
             use human_panic::{handle_dump, metadata, print_msg};
             let meta = metadata!()
                 .authors(env!("CARGO_PKG_AUTHORS"))
@@ -169,22 +180,9 @@ pub fn initialize_panic_handler() -> Result<()> {
                 .support(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"));
 
             let file_path = handle_dump(&meta, panic_info);
-            // prints human-panic message
-            print_msg(file_path, &meta)
-                .expect("human-panic: printing error message to console failed");
-            eprintln!("{}", panic_hook.panic_report(panic_info)); // prints color-eyre stack trace to stderr
-        }
-        let msg = format!("{}", panic_hook.panic_report(panic_info));
-        log::error!("Error: {}", strip_ansi_escapes::strip_str(msg));
-
-        #[cfg(debug_assertions)]
-        {
-            // Better Panic stacktrace that is only enabled when debugging.
-            better_panic::Settings::auto()
-                .most_recent_first(false)
-                .lineno_suffix(true)
-                .verbosity(better_panic::Verbosity::Full)
-                .create_panic_handler()(panic_info);
+            // human-panic message, then the color-eyre stack trace
+            let _ = print_msg(file_path, &meta);
+            eprintln!("{report}");
         }
 
         std::process::exit(libc::EXIT_FAILURE);
@@ -192,9 +190,32 @@ pub fn initialize_panic_handler() -> Result<()> {
     Ok(())
 }
 
+/// Data (log) and config directories of the user who started netscanner,
+/// when that differs from the effective user (a `sudo` or setuid run). Under
+/// `sudo`, `$HOME` is root's, but files are accessed with the invoking
+/// user's permissions, so the directories must be in that user's home.
+/// Same layout as `directories::ProjectDirs` for this project.
+fn invoking_user_dirs() -> Option<(PathBuf, PathBuf)> {
+    crate::privs::invoking_user()?;
+    let home = crate::privs::user_home_dir()?;
+    if cfg!(target_os = "macos") {
+        let dir = home
+            .join("Library/Application Support")
+            .join(concat!("com.kdheepak.", env!("CARGO_PKG_NAME")));
+        Some((dir.clone(), dir))
+    } else {
+        Some((
+            home.join(".local/share").join(env!("CARGO_PKG_NAME")),
+            home.join(".config").join(env!("CARGO_PKG_NAME")),
+        ))
+    }
+}
+
 pub fn get_data_dir() -> PathBuf {
     if let Some(s) = DATA_FOLDER.clone() {
         s
+    } else if let Some((data, _)) = invoking_user_dirs() {
+        data
     } else if let Some(proj_dirs) = project_directory() {
         proj_dirs.data_local_dir().to_path_buf()
     } else {
@@ -205,6 +226,8 @@ pub fn get_data_dir() -> PathBuf {
 pub fn get_config_dir() -> PathBuf {
     if let Some(s) = CONFIG_FOLDER.clone() {
         s
+    } else if let Some((_, config)) = invoking_user_dirs() {
+        config
     } else if let Some(proj_dirs) = project_directory() {
         proj_dirs.config_local_dir().to_path_buf()
     } else {
