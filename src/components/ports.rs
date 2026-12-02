@@ -2,16 +2,17 @@ use color_eyre::eyre::Result;
 
 use ratatui::style::Stylize;
 
-use port_desc::{PortDescription, TransportProtocol};
 use ratatui::{prelude::*, widgets::*};
 use std::net::IpAddr;
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::Component;
 use super::discovery::{Discovery, next_index, previous_index};
 use crate::enums::COMMON_PORTS;
-use crate::scan_core::ports::{POOL_SIZE, scan_tcp_ports};
+use crate::scan_core::ports::{
+    DEFAULT_DETECT_TIMEOUT, POOL_SIZE, PortService, detect_services, scan_tcp_ports, service_name,
+};
 use crate::{
     action::Action,
     config::DEFAULT_BORDER_STYLE,
@@ -27,6 +28,10 @@ pub struct ScannedIpPorts {
     state: PortsScanState,
     hostname: String,
     pub ports: Vec<u16>,
+    /// Service detection results, filled after the port scan finished.
+    pub services: Vec<PortService>,
+    /// Service detection is running for this host.
+    detecting: bool,
 }
 
 pub struct Ports {
@@ -36,7 +41,10 @@ pub struct Ports {
     list_state: ListState,
     scrollbar_state: ScrollbarState,
     spinner_index: usize,
-    port_desc: Option<PortDescription>,
+    /// Service detection results `(ip, services)` from spawned tasks; kept
+    /// off the global `Action` enum and drained on every `update`.
+    services_tx: UnboundedSender<(String, Vec<PortService>)>,
+    services_rx: UnboundedReceiver<(String, Vec<PortService>)>,
 }
 
 impl Default for Ports {
@@ -47,11 +55,7 @@ impl Default for Ports {
 
 impl Ports {
     pub fn new() -> Self {
-        let mut port_desc = None;
-        if let Ok(pd) = PortDescription::default() {
-            port_desc = Some(pd);
-        }
-
+        let (services_tx, services_rx) = unbounded_channel();
         Self {
             active_tab: TabsEnum::Discovery,
             action_tx: None,
@@ -63,7 +67,8 @@ impl Ports {
             },
             scrollbar_state: ScrollbarState::new(0),
             spinner_index: 0,
-            port_desc,
+            services_tx,
+            services_rx,
         }
     }
 
@@ -90,6 +95,8 @@ impl Ports {
                 hostname: String::new(),
                 state: PortsScanState::Waiting,
                 ports: Vec::new(),
+                services: Vec::new(),
+                detecting: false,
             });
 
             self.ip_ports
@@ -121,19 +128,27 @@ impl Ports {
         };
 
         entry.state = PortsScanState::Scanning;
+        entry.services.clear();
+        entry.detecting = false;
 
         // -- results are keyed by IP, not list index: the list is re-sorted
         // whenever discovery adds hosts while the scan runs
         let ip_key = entry.ip.clone();
         let ports = COMMON_PORTS.to_vec();
+        let services_tx = self.services_tx.clone();
 
         tokio::spawn(async move {
             let open_ports =
                 scan_tcp_ports(ip, &ports, POOL_SIZE, Duration::from_secs(2), None).await;
-            for port in open_ports {
-                let _ = tx.send(Action::PortScan(ip_key.clone(), port));
+            for port in &open_ports {
+                let _ = tx.send(Action::PortScan(ip_key.clone(), *port));
             }
-            let _ = tx.send(Action::PortScanDone(ip_key));
+            let _ = tx.send(Action::PortScanDone(ip_key.clone()));
+            // -- then identify what runs on the open ports
+            if !open_ports.is_empty() {
+                let services = detect_services(ip, None, &open_ports, DEFAULT_DETECT_TIMEOUT).await;
+                let _ = services_tx.send((ip_key, services));
+            }
         });
     }
 
@@ -149,6 +164,53 @@ impl Ports {
         {
             ip_ports.ports.push(port);
         }
+    }
+
+    /// Apply finished service detections (keyed by IP, like port results).
+    fn drain_services(&mut self) {
+        while let Ok((ip, services)) = self.services_rx.try_recv() {
+            if let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == ip) {
+                entry.services = services;
+                entry.detecting = false;
+            }
+        }
+    }
+
+    /// One compact line per detected service: "22 ssh OpenSSH_9.6".
+    fn service_lines(&self, ip: &ScannedIpPorts, width: usize) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        if ip.detecting {
+            let spinner = SPINNER_SYMBOLS[self.spinner_index];
+            lines.push(Line::from(vec![
+                "SVC:   ".yellow(),
+                spinner.magenta(),
+                " detecting services".gray(),
+            ]));
+            return lines;
+        }
+        let avail = width.saturating_sub(7);
+        let mut first = true;
+        for svc in &ip.services {
+            let summary = svc.summary();
+            if summary.is_empty() {
+                continue;
+            }
+            let label = if first { "SVC:   " } else { "       " };
+            first = false;
+            let port = svc.port.to_string();
+            let name = svc.service.clone().unwrap_or_default();
+            let used = port.len() + 1 + name.len() + 1;
+            let detail: String = summary.chars().take(avail.saturating_sub(used)).collect();
+            lines.push(Line::from(vec![
+                label.yellow(),
+                port.green(),
+                " ".into(),
+                name.light_magenta(),
+                " ".into(),
+                detail.white(),
+            ]));
+        }
+        lines
     }
 
     fn make_list(&self, rect: Rect) -> List<'_> {
@@ -179,11 +241,10 @@ impl Ports {
 
                     ports_spans.push(port.green());
 
-                    if let Some(pd) = &self.port_desc {
-                        let p_type = pd.get_port_service_name(p.to_owned(), TransportProtocol::Tcp);
+                    if let Some(p_type) = service_name(*p) {
                         let p_type_str = format!("({})", p_type);
-                        ports_spans.push(p_type_str.clone().light_magenta());
                         line_size += p_type_str.len();
+                        ports_spans.push(p_type_str.light_magenta());
                     }
 
                     ports_spans.push(", ".yellow());
@@ -198,6 +259,7 @@ impl Ports {
                 }
             }
             lines.push(Line::from(ports_spans.clone()));
+            lines.extend(self.service_lines(ip, (rect.width as usize).saturating_sub(6)));
 
             let t = Text::from(lines);
             items.push(t);
@@ -258,6 +320,8 @@ impl Component for Ports {
     }
 
     fn update(&mut self, action: Action) -> Result<Option<Action>> {
+        self.drain_services();
+
         if let Action::Tick = action {
             self.spinner_index = (self.spinner_index + 1) % SPINNER_SYMBOLS.len();
         }
@@ -292,6 +356,8 @@ impl Component for Ports {
             && let Some(n) = self.ip_ports.iter_mut().find(|item| item.ip == *ip)
         {
             n.state = PortsScanState::Done;
+            // -- the scan task runs service detection next when ports are open
+            n.detecting = !n.ports.is_empty() && n.services.is_empty();
         }
 
         // -- PING IP

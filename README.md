@@ -86,6 +86,15 @@ scripts/dev.sh check                                 # fmt, clippy -D warnings, 
 scripts/dev.sh deb                                   # release .deb (needs cargo-deb)
 ```
 
+Every command is also a [`just`](https://github.com/casey/just) recipe (`just check`, `just e2e`, `just run scan 10.0.0.0/24`, …); `just` is optional.
+
+### Testing
+- `scripts/dev.sh check` (or `just check`): formatting, clippy and unit tests, as CI runs them.
+- `scripts/dev.sh e2e` (or `just e2e`): end-to-end tests against a real virtual network. `tests/e2e/netns.sh` builds a private lab in an unprivileged user namespace (falling back to passwordless `sudo`) — a scanner namespace with `veth0` = `10.99.0.1/24`, `fd99::1/64` and three peers on a bridge (`.10` with SSH-banner/HTTP services, `.11` ignoring IPv4 ping, `.12` plain) — and runs `interfaces`, `scan` (IPv4 and IPv6), `ports` and `wifi` with `--json` as a non-root user with file capabilities. Needs Linux, util-linux, iproute2, `setcap` and python3. Pass test names to filter (`scripts/dev.sh e2e -- scan_v6`), skip tests with `NETSCANNER_E2E_SKIP=name1,name2`, or explore the lab with `tests/e2e/netns.sh --shell target/debug/netscanner /tmp/lab`. Without `NETSCANNER_E2E=1`, `cargo test` skips them.
+
+### Releasing
+`scripts/release.sh 0.7.5` (or `just release 0.7.5`; add `--dry-run` / `just release-dry-run 0.7.5` to preview) checks for a clean tree, bumps the version in `Cargo.toml`/`Cargo.lock`, prepends a `debian/changelog` entry built from the commit subjects since the last tag, commits `release v0.7.5` and creates the annotated tag `v0.7.5`. It never pushes; it prints the `git push` command. Pushing the tag runs `.github/workflows/release.yml`, which builds `netscanner-<version>-<target>.tar.gz` for x86_64/aarch64 Linux (glibc 2.28+, via cargo-zigbuild) and x86_64/aarch64 macOS, the amd64 `.deb` and `SHA256SUMS`, and publishes the GitHub release.
+
 ## Install on `Arch Linux`
 ```
 pacman -S netscanner

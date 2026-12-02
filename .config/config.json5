@@ -12,6 +12,8 @@
       "<c>": "Clear",
       "<s>": "Scan",
       "<e>": "Export",
+      "<w>": "WritePcap", // Packets tab: save captured frames as ~/.netscanner/capture.*.pcap
+      "<b>": "CaptureFilter", // Packets tab: edit the capture filter (tcpdump-like, userspace)
       "<up>": "Up",
       "<down>": "Down",
       "<left>": "Left",

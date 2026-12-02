@@ -8,6 +8,12 @@
 #   check             cargo fmt --check, clippy -D warnings, tests (same as CI)
 #   run [-- args]     build, then run netscanner (TUI when no args) using --mode
 #   deb               build the release .deb (needs cargo-deb)
+#   e2e [-- args]     end-to-end tests in a private virtual network
+#                     (NETSCANNER_E2E=1 cargo test --test e2e); args go to the
+#                     test harness, e.g. `-- scan_v6`. Linux only; see
+#                     tests/e2e/netns.sh. NETSCANNER_E2E_SKIP=test1,test2 skips
+#   release VERSION   bump version, debian/changelog entry, commit + tag
+#                     (never pushes) — see scripts/release.sh
 #
 # Options:
 #   -r, --release     use the release profile
@@ -28,6 +34,7 @@
 #   scripts/dev.sh -r run -- scan 192.168.1.0/24        # release CLI scan
 #   scripts/dev.sh -m sandbox run -- scan 127.0.0.1 --interface lo --json
 #   scripts/dev.sh check
+#   scripts/dev.sh e2e
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -118,6 +125,14 @@ case "$COMMAND" in
         command -v cargo-deb >/dev/null || die "cargo-deb not found: cargo install cargo-deb"
         cargo deb --no-build
         ;;
+    e2e)
+        [[ "$(uname -s)" == Linux ]] || die "e2e tests are Linux-only"
+        flags=()
+        [[ "$PROFILE" == release ]] && flags+=(--release)
+        echo ">> NETSCANNER_E2E=1 cargo test ${flags[*]:-} --test e2e -- --nocapture ${ARGS[*]:-}"
+        NETSCANNER_E2E=1 exec cargo test "${flags[@]}" --test e2e -- --nocapture "${ARGS[@]}"
+        ;;
+    release) exec "$ROOT/scripts/release.sh" "${ARGS[@]}" ;;
     run)
         build
         case "$MODE" in
@@ -128,5 +143,5 @@ case "$COMMAND" in
             *) die "unknown mode '$MODE' (sudo, caps, sandbox, plain)" ;;
         esac
         ;;
-    *) die "unknown command '$COMMAND' (build, check, run, deb)" ;;
+    *) die "unknown command '$COMMAND' (build, check, run, deb, e2e, release)" ;;
 esac

@@ -1,10 +1,12 @@
-//! Headless host discovery (ping sweep + ARP + reverse DNS + OUI vendor).
+//! Headless host discovery (ARP sweep + ping sweep + reverse DNS/mDNS + OUI
+//! vendor).
 //!
 //! Extracted from `src/components/discovery.rs` (TUI-only). The TUI drives
 //! the primitives through its `Action` loop; the CLI uses the full
-//! `scan_hosts` orchestration. Both share the same implementations.
+//! [`scan_hosts`] orchestration, [`scan_hosts_with_events`] streams the same
+//! scan as [`DiscoveryEvent`]s. Both share the same implementations.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -15,8 +17,8 @@ use color_eyre::eyre::{Result, eyre};
 use futures::future::{BoxFuture, join_all};
 use pnet::datalink::{Channel, DataLinkSender, NetworkInterface};
 use pnet::packet::{
-    MutablePacket, Packet,
-    arp::{ArpHardwareTypes, ArpOperations, ArpPacket, MutableArpPacket},
+    MutablePacket,
+    arp::{ArpHardwareTypes, ArpOperations, MutableArpPacket},
     ethernet::{EtherTypes, MutableEthernetPacket},
 };
 use pnet::util::MacAddr;
@@ -25,6 +27,10 @@ use surge_ping::{Client, Config, ICMP, IcmpPacket, PingIdentifier, PingSequence}
 use tokio::sync::Semaphore;
 
 use super::HostEntry;
+use super::arp;
+#[cfg(target_os = "linux")]
+use super::capture::NdListener;
+use super::capture::{CaptureMap, lock};
 #[cfg(target_os = "linux")]
 use crate::scan_core::ndp;
 #[cfg(target_os = "linux")]
@@ -33,6 +39,8 @@ use crate::utils::get_ips_from_cidr;
 
 /// Default concurrency for the ping sweep (same as the TUI).
 pub const POOL_SIZE: usize = 32;
+
+pub use super::capture::ArpListener;
 
 pub use super::oui::OuiDb;
 
@@ -48,8 +56,9 @@ pub fn vendor_for_mac(oui: &OuiDb, mac: &str) -> Option<String> {
 }
 
 /// Unified reverse hostname resolution without blocking the async runtime:
-/// system reverse DNS first, then an mDNS PTR fallback for IPv4 targets on a
-/// local interface's subnet (see [`crate::mdns`]). IPv6 targets stay DNS-only.
+/// system reverse DNS first, then an mDNS PTR fallback for targets on a
+/// local interface's subnet (see [`crate::mdns`]). For many hosts at once
+/// prefer [`crate::mdns::reverse_lookup_batch`] (one window for all).
 pub async fn resolve_hostname(ip: IpAddr) -> Option<String> {
     crate::mdns::resolve_hostname(ip).await
 }
@@ -94,10 +103,23 @@ pub fn is_root_required_abort(err: &color_eyre::eyre::Report) -> bool {
         .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
-/// ICMP ping-sweep a CIDR range with bounded concurrency.
+/// ICMP ping-sweep a CIDR range with bounded concurrency ([`POOL_SIZE`]).
 ///
 /// Calls `on_event` for every result; returns the number of alive hosts.
 pub async fn ping_sweep<F>(cidr: &Ipv4Cidr, timeout: Duration, on_event: F) -> Result<u64>
+where
+    F: Fn(PingEvent) + Send + Sync + 'static,
+{
+    ping_sweep_with_concurrency(cidr, timeout, POOL_SIZE, on_event).await
+}
+
+/// [`ping_sweep`] with `concurrency` pings in flight (at least 1).
+pub async fn ping_sweep_with_concurrency<F>(
+    cidr: &Ipv4Cidr,
+    timeout: Duration,
+    concurrency: usize,
+    on_event: F,
+) -> Result<u64>
 where
     F: Fn(PingEvent) + Send + Sync + 'static,
 {
@@ -114,7 +136,7 @@ where
     // pinger by identifier), instead of one per address
     let client = Client::new(&Config::default())
         .map_err(|e| eyre!("Cannot create ICMP ping client: {e}"))?;
-    let semaphore = Arc::new(Semaphore::new(POOL_SIZE));
+    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
     let alive_count = Arc::new(AtomicU64::new(0));
 
     let tasks: Vec<_> = ips
@@ -178,19 +200,32 @@ pub async fn ping_sweep_v6<F>(
 where
     F: Fn(PingEvent) + Send + Sync + 'static,
 {
-    let raw_ping: RawScopedPing = cfg_select! {
-        target_os = "linux" => ping6::ping6,
-        _ => |_, _, _| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-    };
-    ping_sweep_v6_with(cidr, interface, timeout, on_event, raw_ping).await
+    ping_sweep_v6_with(
+        cidr,
+        interface,
+        timeout,
+        POOL_SIZE,
+        on_event,
+        default_raw_ping(),
+    )
+    .await
 }
 
-/// Like [`ping_sweep_v6`] with the raw scoped ping injectable for offline
-/// tests of the error propagation.
+/// The platform's raw scoped ping ([`ping6::ping6`] on Linux).
+fn default_raw_ping() -> RawScopedPing {
+    cfg_select! {
+        target_os = "linux" => ping6::ping6,
+        _ => |_, _, _| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+    }
+}
+
+/// Like [`ping_sweep_v6`] with the concurrency and the raw scoped ping
+/// injectable (offline tests of the error propagation).
 async fn ping_sweep_v6_with<F>(
     cidr: &Ipv6Cidr,
     interface: &NetworkInterface,
     timeout: Duration,
+    concurrency: usize,
     on_event: F,
     raw_ping: RawScopedPing,
 ) -> Result<u64>
@@ -210,7 +245,7 @@ where
     let interface_index = interface.index;
     let client = Client::new(&Config::builder().kind(ICMP::V6).build())
         .map_err(|e| eyre!("Cannot create ICMPv6 ping client: {e}"))?;
-    let semaphore = Arc::new(Semaphore::new(POOL_SIZE));
+    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
     let alive_count = Arc::new(AtomicU64::new(0));
     // First raw-socket PermissionDenied, if any: the sweep aborts with the
     // clear root-required error instead of reporting every host dead.
@@ -315,14 +350,21 @@ static ARP_SENDERS: LazyLock<Mutex<HashMap<String, Box<dyn DataLinkSender>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Build the Ethernet frame of an ARP request for `target_ip`, sourced from
-/// the interface's MAC and first IPv4 address. `None` when the interface has
+/// the interface's MAC and the IPv4 address whose network contains the
+/// target (the first IPv4 address otherwise). `None` when the interface has
 /// no MAC or no IPv4 address.
 fn build_arp_request(interface: &NetworkInterface, target_ip: Ipv4Addr) -> Option<[u8; 42]> {
     let interface_mac = interface.mac?;
-    let source_ip = interface.ips.iter().find_map(|ip| match ip.ip() {
-        IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(_) => None,
-    })?;
+    let v4_nets = || {
+        interface.ips.iter().filter_map(|net| match net {
+            ipnetwork::IpNetwork::V4(n) => Some(n),
+            ipnetwork::IpNetwork::V6(_) => None,
+        })
+    };
+    let source_ip = v4_nets()
+        .find(|n| n.contains(target_ip))
+        .or_else(|| v4_nets().next())?
+        .ip();
 
     let mut ethernet_buffer = [0u8; 42];
     let mut ethernet_packet = MutableEthernetPacket::new(&mut ethernet_buffer)?;
@@ -454,6 +496,1040 @@ pub fn read_ipv6_neighbor_cache(interface: &str) -> Vec<(Ipv6Addr, String)> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Full headless orchestration (used by the CLI; the TUI migrates to it)
+// ---------------------------------------------------------------------------
+
+/// Default number of ICMP pings in flight during [`scan_hosts`].
+pub const DEFAULT_CONCURRENCY: usize = 256;
+/// Default ARP request rate during [`scan_hosts`] (packets per second).
+pub const DEFAULT_ARP_RATE_PPS: u32 = 1000;
+/// How often captured ARP/NDP replies are merged into the host table.
+const MERGE_TICK: Duration = Duration::from_millis(100);
+/// The settle phase ends early once no new ARP/NDP reply arrived for this
+/// long after the last retry round (bounded by `settle_time`).
+const SETTLE_QUIET: Duration = Duration::from_secs(1);
+/// Retry rounds of IPv6 neighbor solicitations for alive hosts without MAC.
+#[cfg(target_os = "linux")]
+const ND_RETRY_ROUNDS: u32 = 2;
+/// Pause before each IPv6 solicitation retry round.
+#[cfg(target_os = "linux")]
+const ND_ROUND_GAP: Duration = Duration::from_millis(700);
+
+/// How IPv4 hosts are probed by [`scan_hosts`] / [`scan_hosts_with_events`].
+/// IPv6 scans ignore it (ICMPv6 + NDP).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DiscoveryMethod {
+    /// ARP + ICMP when the range is on-link for the interface (it has an
+    /// IPv4 network overlapping the range) and the interface can ARP; ICMP
+    /// only otherwise (routed ranges). Also degrades to ICMP only (MACs
+    /// from the kernel ARP cache) when the ARP capture cannot be opened.
+    #[default]
+    Auto,
+    /// ARP sweep only, forced even when the range does not look on-link.
+    /// Errors when the interface cannot ARP (loopback, tun, no IPv4).
+    Arp,
+    /// ICMP ping sweep only; alive on-link hosts are still ARP-resolved for
+    /// their MAC.
+    Icmp,
+    /// ARP sweep and ICMP sweep, ARP forced as with [`Self::Arp`].
+    Both,
+}
+
+impl DiscoveryMethod {
+    /// Lower-case name, as accepted by [`std::str::FromStr`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Arp => "arp",
+            Self::Icmp => "icmp",
+            Self::Both => "both",
+        }
+    }
+}
+
+impl std::fmt::Display for DiscoveryMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DiscoveryMethod {
+    type Err = color_eyre::eyre::Report;
+
+    /// Parses `auto`, `arp`, `icmp` or `both` (case-insensitive).
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "arp" => Ok(Self::Arp),
+            "icmp" | "ping" => Ok(Self::Icmp),
+            "both" | "arp+icmp" => Ok(Self::Both),
+            other => Err(eyre!(
+                "unknown discovery method '{other}' (expected auto, arp, icmp or both)"
+            )),
+        }
+    }
+}
+
+/// Options for [`scan_hosts`] / [`scan_hosts_with_events`]. Build with
+/// struct-update syntax over `Default::default()`.
+#[derive(Debug, Clone)]
+pub struct DiscoveryOptions {
+    /// Per-ping timeout. Default: 2s (same as the TUI).
+    pub ping_timeout: Duration,
+    /// Upper bound of the settle phase after probing, waiting for late
+    /// ARP/NDP replies. Ends early once replies stop for ~1s; skipped when
+    /// no ARP/NDP is in use. Default: 5s.
+    pub settle_time: Duration,
+    /// IPv4 probing method. Default: [`DiscoveryMethod::Auto`].
+    pub method: DiscoveryMethod,
+    /// ICMP pings in flight at once (clamped to at least 1). Default: 256.
+    pub concurrency: usize,
+    /// ARP requests per second (`0` = unpaced). Default: 1000.
+    pub arp_rate_pps: u32,
+}
+
+impl Default for DiscoveryOptions {
+    fn default() -> Self {
+        Self {
+            ping_timeout: Duration::from_secs(2),
+            settle_time: Duration::from_secs(5),
+            method: DiscoveryMethod::Auto,
+            concurrency: DEFAULT_CONCURRENCY,
+            arp_rate_pps: DEFAULT_ARP_RATE_PPS,
+        }
+    }
+}
+
+/// Streaming event of [`scan_hosts_with_events`].
+///
+/// Consumers should **upsert hosts by `ip`**: the same host is reported
+/// again (with the full current entry) every time one of its fields gets
+/// filled. Fields are fill-only during a scan — a non-empty `mac`,
+/// `hostname` or `vendor` is never cleared or overwritten.
+#[derive(Debug, Clone)]
+pub enum DiscoveryEvent {
+    /// A host appeared or one of its fields (mac/hostname/vendor) changed.
+    /// Carries the full current entry.
+    Host(HostEntry),
+    /// Progress of the probing phase. Units are probes, not hosts (an
+    /// ARP+ICMP scan of 256 addresses has `total` 512); `done` reaches
+    /// `total` when probing ends. Throttled to ~200 events per scan, the
+    /// first one is `done: 0`.
+    Progress { done: u64, total: u64 },
+    /// Probing finished; the settle phase (late ARP/NDP replies, batched
+    /// mDNS, bounded reverse-DNS wait) is running. Emitted exactly once on
+    /// success. Host events may still follow.
+    Settling,
+}
+
+/// Callback receiving [`DiscoveryEvent`]s.
+type EventSink = Arc<dyn Fn(DiscoveryEvent) + Send + Sync>;
+
+/// Throttled probe progress reporting.
+struct Progress {
+    done: AtomicU64,
+    total: u64,
+    step: u64,
+    emit: EventSink,
+}
+
+impl Progress {
+    /// Progress events emitted per scan (roughly).
+    const EVENTS: u64 = 200;
+
+    fn new(total: u64, emit: EventSink) -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            total,
+            step: (total / Self::EVENTS).max(1),
+            emit,
+        }
+    }
+
+    fn start(&self) {
+        (self.emit)(DiscoveryEvent::Progress {
+            done: 0,
+            total: self.total,
+        });
+    }
+
+    /// One probe finished.
+    fn tick(&self) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if done <= self.total && (done.is_multiple_of(self.step) || done == self.total) {
+            (self.emit)(DiscoveryEvent::Progress {
+                done,
+                total: self.total,
+            });
+        }
+    }
+}
+
+/// Per-scan host table: fill-only upserts, emitting a
+/// [`DiscoveryEvent::Host`] for every change. Events are emitted while the
+/// table lock is held, so per-host events arrive in order; the callback
+/// must therefore be cheap and must not block (e.g. send on a channel).
+struct HostTable<K> {
+    hosts: Mutex<BTreeMap<K, HostEntry>>,
+    emit: EventSink,
+    oui: Option<&'static OuiDb>,
+}
+
+impl<K> HostTable<K>
+where
+    K: Ord + Copy + Into<IpAddr>,
+{
+    fn new(emit: EventSink, oui: Option<&'static OuiDb>) -> Self {
+        Self {
+            hosts: Mutex::new(BTreeMap::new()),
+            emit,
+            oui,
+        }
+    }
+
+    /// Insert `ip` if unknown and fill its empty `mac` (plus vendor) and
+    /// `hostname` from the given values. Emits one Host event when
+    /// anything changed. Returns whether the host was newly inserted.
+    fn upsert(&self, ip: K, mac: Option<&str>, hostname: Option<&str>) -> bool {
+        let mut hosts = lock(&self.hosts);
+        let mut inserted = false;
+        let entry = hosts.entry(ip).or_insert_with(|| {
+            inserted = true;
+            HostEntry {
+                ip: ip.into().to_string(),
+                mac: String::new(),
+                hostname: String::new(),
+                vendor: String::new(),
+            }
+        });
+        let mut changed = inserted;
+        // an all-zero MAC (loopback, incomplete cache entry) is no MAC
+        if let Some(mac) = mac.filter(|m| !m.is_empty() && *m != "00:00:00:00:00:00")
+            && entry.mac.is_empty()
+        {
+            entry.mac = mac.to_string();
+            if entry.vendor.is_empty()
+                && let Some(vendor) = self.oui.and_then(|oui| vendor_for_mac(oui, mac))
+            {
+                entry.vendor = vendor;
+            }
+            changed = true;
+        }
+        if let Some(hostname) = hostname.filter(|h| !h.is_empty())
+            && entry.hostname.is_empty()
+        {
+            entry.hostname = hostname.to_string();
+            changed = true;
+        }
+        if changed {
+            (self.emit)(DiscoveryEvent::Host(entry.clone()));
+        }
+        inserted
+    }
+
+    /// Fill the MAC of a known host only (never inserts).
+    fn fill_mac(&self, ip: K, mac: &str) {
+        if lock(&self.hosts).contains_key(&ip) {
+            self.upsert(ip, Some(mac), None);
+        }
+    }
+
+    /// Keys of the hosts matching `pred`.
+    fn keys_where(&self, pred: impl Fn(&HostEntry) -> bool) -> Vec<K> {
+        lock(&self.hosts)
+            .iter()
+            .filter(|(_, entry)| pred(entry))
+            .map(|(ip, _)| *ip)
+            .collect()
+    }
+
+    /// All entries, sorted by IP.
+    fn entries(&self) -> Vec<HostEntry> {
+        lock(&self.hosts).values().cloned().collect()
+    }
+}
+
+/// Reverse-DNS resolution seam: resolves `ip` to a hostname, `None` when
+/// resolution fails. Production flows pass [`real_hostname_resolver`]
+/// (system reverse DNS on a blocking thread); tests inject a stub so the
+/// DNS kick is observable without touching a live network.
+type HostnameResolver = Arc<dyn Fn(IpAddr) -> BoxFuture<'static, Option<String>> + Send + Sync>;
+
+/// Batched mDNS seam: resolves a set of addresses at once (one window).
+type MdnsBatchResolver =
+    Arc<dyn Fn(Vec<IpAddr>) -> BoxFuture<'static, HashMap<IpAddr, String>> + Send + Sync>;
+
+/// Production [`HostnameResolver`]: system reverse DNS only — mDNS runs
+/// batched at the end of probing ([`real_mdns_resolver`]).
+fn real_hostname_resolver() -> HostnameResolver {
+    Arc::new(|ip: IpAddr| -> BoxFuture<'static, Option<String>> {
+        Box::pin(crate::mdns::system_reverse_dns(ip))
+    })
+}
+
+/// Production [`MdnsBatchResolver`], scoped to the scanned interface.
+fn real_mdns_resolver(interface_index: u32) -> MdnsBatchResolver {
+    Arc::new(
+        move |ips: Vec<IpAddr>| -> BoxFuture<'static, HashMap<IpAddr, String>> {
+            Box::pin(async move {
+                crate::mdns::reverse_lookup_batch(
+                    &ips,
+                    Some(interface_index),
+                    crate::mdns::MDNS_TIMEOUT,
+                )
+                .await
+            })
+        },
+    )
+}
+
+/// Name-resolution tasks still running for a scan, so the result can wait
+/// for them (bounded) instead of dropping late hostnames. Every task is
+/// aborted when the set is dropped (scan cancelled) or the wait times out.
+#[derive(Default)]
+struct DnsJobs(Mutex<Vec<tokio::task::JoinHandle<()>>>);
+
+/// Aborts a task when dropped (a no-op once it has finished).
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl DnsJobs {
+    fn push(&self, job: tokio::task::JoinHandle<()>) {
+        lock(&self.0).push(job);
+    }
+
+    /// Wait until every job (including jobs pushed meanwhile) has finished
+    /// or `limit` has elapsed; jobs still running then are aborted.
+    async fn wait(&self, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let Some(job) = lock(&self.0).pop() else {
+                return;
+            };
+            let _abort = AbortOnDrop(job.abort_handle());
+            if tokio::time::timeout_at(deadline, job).await.is_err() {
+                break;
+            }
+        }
+        self.abort_all();
+    }
+
+    fn abort_all(&self) {
+        for job in lock(&self.0).drain(..) {
+            job.abort();
+        }
+    }
+}
+
+impl Drop for DnsJobs {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+/// Upper bound on waiting for name lookups after the settle phase (system
+/// reverse DNS per host, the mDNS batch window is 1.5s).
+const DNS_GRACE: Duration = Duration::from_secs(5);
+
+/// Shared state of one scan: host table plus the name-resolution seams.
+struct ScanCtx<K> {
+    table: Arc<HostTable<K>>,
+    resolve: HostnameResolver,
+    mdns: MdnsBatchResolver,
+    jobs: Arc<DnsJobs>,
+}
+
+impl<K> Clone for ScanCtx<K> {
+    fn clone(&self) -> Self {
+        Self {
+            table: self.table.clone(),
+            resolve: self.resolve.clone(),
+            mdns: self.mdns.clone(),
+            jobs: self.jobs.clone(),
+        }
+    }
+}
+
+impl<K> ScanCtx<K>
+where
+    K: Ord + Copy + Into<IpAddr> + Send + Sync + 'static,
+{
+    fn new(emit: EventSink, resolve: HostnameResolver, mdns: MdnsBatchResolver) -> Self {
+        Self {
+            table: Arc::new(HostTable::new(emit, load_oui())),
+            resolve,
+            mdns,
+            jobs: Arc::new(DnsJobs::default()),
+        }
+    }
+
+    /// A live host was observed (optionally with its MAC): upsert it and
+    /// kick off its reverse-DNS lookup when it is new. Returns whether it
+    /// is new. Must be called from a tokio context.
+    fn observe(&self, ip: K, mac: Option<&str>) -> bool {
+        let inserted = self.table.upsert(ip, mac, None);
+        if inserted {
+            let table = self.table.clone();
+            let lookup = (self.resolve)(ip.into());
+            self.jobs.push(tokio::spawn(async move {
+                if let Some(hostname) = lookup.await {
+                    table.upsert(ip, None, Some(&hostname));
+                }
+            }));
+        }
+        inserted
+    }
+
+    /// Resolve `ips` in one mDNS batch (a background job awaited by
+    /// [`DnsJobs::wait`]); answers fill empty hostnames only.
+    fn kick_mdns(&self, ips: &[K]) {
+        if ips.is_empty() {
+            return;
+        }
+        let by_ip: HashMap<IpAddr, K> = ips.iter().map(|k| ((*k).into(), *k)).collect();
+        let lookup = (self.mdns)(by_ip.keys().copied().collect());
+        let table = self.table.clone();
+        self.jobs.push(tokio::spawn(async move {
+            for (ip, name) in lookup.await {
+                if let Some(key) = by_ip.get(&ip) {
+                    table.upsert(*key, None, Some(&name));
+                }
+            }
+        }));
+    }
+
+    /// Unnamed hosts not in `exclude`.
+    fn unnamed_except(&self, exclude: &[K]) -> Vec<K> {
+        self.table
+            .keys_where(|e| e.hostname.is_empty())
+            .into_iter()
+            .filter(|ip| !exclude.contains(ip))
+            .collect()
+    }
+}
+
+/// Sets a stop flag when dropped: background blocking threads of a scan
+/// (ARP rounds, ND retries) poll it and exit when the scan is cancelled.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl StopOnDrop {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        self.0.clone()
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Drive `fut` to completion, calling `on_tick` every [`MERGE_TICK`].
+async fn with_ticks<T>(fut: impl Future<Output = T>, mut on_tick: impl FnMut()) -> T {
+    tokio::pin!(fut);
+    let mut tick = tokio::time::interval(MERGE_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            out = &mut fut => return out,
+            _ = tick.tick() => on_tick(),
+        }
+    }
+}
+
+/// Settle phase: merge every [`MERGE_TICK`] (via `merge`, which returns
+/// whether anything new arrived) until nothing new arrived for `quiet`
+/// ([`SETTLE_QUIET`] in scans), at most `limit` from now.
+async fn settle(limit: Duration, quiet: Duration, mut merge: impl FnMut() -> bool) {
+    let start = Instant::now();
+    let mut quiet_since = start;
+    loop {
+        tokio::time::sleep(MERGE_TICK).await;
+        if merge() {
+            quiet_since = Instant::now();
+        }
+        if quiet_since.elapsed() >= quiet || start.elapsed() >= limit {
+            return;
+        }
+    }
+}
+
+/// Full host-discovery scan of a CIDR range (v4 or v6). Dispatches to the
+/// version-specific flow; both return hosts sorted by IP. Equivalent to
+/// [`scan_hosts_with_events`] with a no-op callback.
+pub async fn scan_hosts(
+    cidr: &IpCidr,
+    interface: &NetworkInterface,
+    options: &DiscoveryOptions,
+) -> Result<Vec<HostEntry>> {
+    scan_hosts_with_events(cidr, interface, options, |_| {}).await
+}
+
+/// Full host-discovery scan streaming [`DiscoveryEvent`]s while it runs.
+///
+/// Returns the final host list (sorted by IP), identical to the state a
+/// consumer obtains by upserting every `Host` event by `ip`.
+///
+/// `on_event` is called from tokio worker threads (and while internal locks
+/// are held, to keep per-host ordering): keep it cheap and non-blocking,
+/// e.g. forward into an unbounded channel. It must not call back into the
+/// scan.
+///
+/// **Cancellation**: dropping the returned future cancels the scan (the
+/// TUI does so when the user switches interfaces). All background work
+/// stops with it: the ARP/NDP capture threads exit at their next read
+/// timeout (<= 200 ms), the ARP/ND retry threads stop before their next
+/// packet, and pending reverse-DNS/mDNS tasks are aborted, so they never
+/// upsert or emit afterwards (a `getnameinfo` call already running on a
+/// blocking thread completes, but its result is discarded). The future is
+/// `Send`: it can be `tokio::spawn`ed and cancelled with
+/// `JoinHandle::abort`.
+pub async fn scan_hosts_with_events<F>(
+    cidr: &IpCidr,
+    interface: &NetworkInterface,
+    options: &DiscoveryOptions,
+    on_event: F,
+) -> Result<Vec<HostEntry>>
+where
+    F: Fn(DiscoveryEvent) + Send + Sync + 'static,
+{
+    let emit: EventSink = Arc::new(on_event);
+    match cidr {
+        IpCidr::V4(cidr) => scan_v4(cidr, interface, options, emit).await,
+        IpCidr::V6(cidr) => scan_v6(cidr, interface, options, emit).await,
+    }
+}
+
+/// Full host-discovery scan of an IPv4 range (see [`scan_v4`]).
+pub async fn scan_hosts_v4(
+    cidr: &Ipv4Cidr,
+    interface: &NetworkInterface,
+    options: &DiscoveryOptions,
+) -> Result<Vec<HostEntry>> {
+    scan_v4(cidr, interface, options, Arc::new(|_| {})).await
+}
+
+/// Spawn the blocking ARP sweep in rounds over `targets`.
+fn spawn_arp_rounds(
+    interface: &NetworkInterface,
+    targets: Vec<Ipv4Addr>,
+    rate_pps: u32,
+    replied: CaptureMap<Ipv4Addr>,
+    stop: Arc<AtomicBool>,
+    progress: Option<Arc<Progress>>,
+) -> tokio::task::JoinHandle<()> {
+    let interface = interface.clone();
+    tokio::task::spawn_blocking(move || {
+        let on_sent = move || {
+            if let Some(progress) = &progress {
+                progress.tick();
+            }
+        };
+        arp::run_arp_rounds(
+            &interface,
+            &targets,
+            arp::ArpRounds {
+                rate_pps,
+                extra_rounds: arp::ARP_EXTRA_ROUNDS,
+                gap: arp::ARP_ROUND_GAP,
+            },
+            &replied,
+            &stop,
+            &on_sent,
+        );
+    })
+}
+
+/// Merge newly captured ARP replies inside `cidr` into the scan. Returns
+/// whether any new reply arrived.
+fn merge_arp(
+    listener: Option<&ArpListener>,
+    cidr: &Ipv4Cidr,
+    ctx: &ScanCtx<Ipv4Addr>,
+    seen: &mut HashSet<Ipv4Addr>,
+) -> bool {
+    let Some(listener) = listener else {
+        return false;
+    };
+    let mut any = false;
+    for (ip, mac) in listener.take_new(seen) {
+        if cidr.contains(&ip) {
+            ctx.observe(ip, Some(&mac.to_string()));
+            any = true;
+        }
+    }
+    any
+}
+
+/// IPv4 discovery, ARP-first on local subnets:
+///
+/// 1. plan the probes ([`arp::plan_v4`]): ARP sweep of every address
+///    (rate-limited, retried in rounds for addresses that have not
+///    replied) when the range is on-link, ICMP sweep always (unless
+///    [`DiscoveryMethod::Arp`]); a host is alive if it answered either;
+/// 2. settle: wait for late ARP replies until quiet for ~1s (bounded by
+///    `settle_time`), batched mDNS for hosts still unnamed;
+/// 3. bounded wait for reverse-DNS/mDNS, then MACs still missing are
+///    filled from the kernel ARP cache (and the interface's own MAC for
+///    its own address). Vendors come from the MAC OUI.
+async fn scan_v4(
+    cidr: &Ipv4Cidr,
+    interface: &NetworkInterface,
+    options: &DiscoveryOptions,
+    emit: EventSink,
+) -> Result<Vec<HostEntry>> {
+    let start = Instant::now();
+    // -- refuse oversized ranges before opening any raw socket
+    crate::utils::check_cidr_cap(IpCidr::V4(*cidr))?;
+    let on_link = arp::ipv4_on_link(&interface.ips, cidr);
+    let mut plan = arp::plan_v4(options.method, on_link, arp::arp_capable(interface))?;
+
+    let listener = if plan.uses_arp() {
+        match ArpListener::start(interface) {
+            Ok(listener) => Some(listener),
+            Err(e)
+                if matches!(
+                    options.method,
+                    DiscoveryMethod::Auto | DiscoveryMethod::Icmp
+                ) =>
+            {
+                log::warn!(
+                    "ARP capture unavailable on {} ({e}); ICMP only",
+                    interface.name
+                );
+                plan = arp::V4Plan::icmp_only();
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    log::debug!(
+        "scan_hosts_v4: {cidr} on {} (on-link {on_link}): {plan:?}",
+        interface.name
+    );
+
+    let ctx: ScanCtx<Ipv4Addr> = ScanCtx::new(
+        emit.clone(),
+        real_hostname_resolver(),
+        real_mdns_resolver(interface.index),
+    );
+    let stop = StopOnDrop::new();
+
+    let addresses = cidr.iter().count() as u64;
+    let total = if plan.arp_sweep { addresses } else { 0 } + if plan.icmp { addresses } else { 0 };
+    let progress = Arc::new(Progress::new(total, emit.clone()));
+    progress.start();
+
+    // -- the interface's own addresses never answer our ARP requests
+    let own = arp::own_addresses_in(interface, cidr);
+    let own_mac = interface
+        .mac
+        .filter(|mac| *mac != MacAddr::zero())
+        .map(|mac| mac.to_string());
+    if plan.arp_sweep {
+        for ip in &own {
+            ctx.observe(*ip, own_mac.as_deref());
+        }
+    }
+
+    // -- probing: ARP rounds (blocking thread) and ICMP sweep in parallel,
+    // captured ARP replies merged every tick
+    let arp_job = match (&listener, plan.arp_sweep) {
+        (Some(listener), true) => Some(spawn_arp_rounds(
+            interface,
+            cidr.iter().map(|c| c.address()).collect(),
+            options.arp_rate_pps,
+            listener.shared_map(),
+            stop.flag(),
+            Some(progress.clone()),
+        )),
+        _ => None,
+    };
+    let icmp_ctx = ctx.clone();
+    let icmp_progress = progress.clone();
+    let icmp = async {
+        if !plan.icmp {
+            return Ok(());
+        }
+        ping_sweep_with_concurrency(
+            cidr,
+            options.ping_timeout,
+            options.concurrency,
+            move |event| match event {
+                PingEvent::Alive(IpAddr::V4(ip)) => {
+                    icmp_ctx.observe(ip, None);
+                }
+                PingEvent::Alive(IpAddr::V6(_)) => {}
+                PingEvent::Done => icmp_progress.tick(),
+            },
+        )
+        .await
+        .map(|_| ())
+    };
+    let arp = async {
+        if let Some(job) = arp_job {
+            let _ = job.await;
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let icmp_result = with_ticks(
+        async {
+            let ((), icmp_result) = tokio::join!(arp, icmp);
+            icmp_result
+        },
+        || {
+            merge_arp(listener.as_ref(), cidr, &ctx, &mut seen);
+        },
+    )
+    .await;
+    if let Err(e) = icmp_result {
+        if !plan.arp_sweep {
+            return Err(e);
+        }
+        log::warn!("ICMP sweep failed ({e}); continuing with ARP results");
+    }
+    merge_arp(listener.as_ref(), cidr, &ctx, &mut seen);
+
+    // -- ICMP-only plan on an on-link range: ARP the alive hosts for MACs
+    if plan.arp_resolve_alive
+        && let Some(listener) = &listener
+    {
+        let targets = ctx.table.keys_where(|e| e.mac.is_empty());
+        let job = spawn_arp_rounds(
+            interface,
+            targets,
+            options.arp_rate_pps,
+            listener.shared_map(),
+            stop.flag(),
+            None,
+        );
+        with_ticks(job, || {
+            merge_arp(Some(listener), cidr, &ctx, &mut seen);
+        })
+        .await
+        .ok();
+    }
+
+    // -- settle: late ARP replies (until quiet), mDNS batch for the hosts
+    // still unnamed at the end of probing
+    emit(DiscoveryEvent::Settling);
+    let first_batch = ctx.unnamed_except(&[]);
+    ctx.kick_mdns(&first_batch);
+    if listener.is_some() {
+        settle(options.settle_time, SETTLE_QUIET, || {
+            merge_arp(listener.as_ref(), cidr, &ctx, &mut seen)
+        })
+        .await;
+    }
+    ctx.kick_mdns(&ctx.unnamed_except(&first_batch));
+    ctx.jobs.wait(DNS_GRACE).await;
+
+    // -- final MAC fill: listener, own MAC, kernel ARP cache
+    merge_arp(listener.as_ref(), cidr, &ctx, &mut seen);
+    let missing = ctx.table.keys_where(|e| e.mac.is_empty());
+    if !missing.is_empty() {
+        let arp_cache = read_arp_cache();
+        for ip in missing {
+            if own.contains(&ip) {
+                if let Some(mac) = &own_mac {
+                    ctx.table.fill_mac(ip, mac);
+                }
+            } else if let Some((_, mac)) = arp_cache
+                .iter()
+                .find(|(cache_ip, _)| cache_ip.parse::<Ipv4Addr>().is_ok_and(|c| c == ip))
+            {
+                ctx.table.fill_mac(ip, mac);
+            }
+        }
+    }
+    if let Some(listener) = listener {
+        listener.stop().await;
+    }
+
+    let result = ctx.table.entries();
+    log::debug!(
+        "scan_hosts_v4: {} hosts in {} ms",
+        result.len(),
+        start.elapsed().as_millis()
+    );
+    Ok(result)
+}
+
+/// Merge an (ip, mac) snapshot into the v6 scan: fills missing MACs of
+/// known hosts and registers hosts only seen via NDP so far (kicking off
+/// their reverse-DNS resolution through the [`HostnameResolver`] seam).
+/// Returns whether a new host was registered. Linux only — the NDP
+/// capture is the only source of such snapshots.
+#[cfg(target_os = "linux")]
+fn merge_nd_snapshot(
+    ctx: &ScanCtx<Ipv6Addr>,
+    snapshot: impl IntoIterator<Item = (Ipv6Addr, MacAddr)>,
+) -> bool {
+    let mut any_new = false;
+    for (ip, mac) in snapshot {
+        any_new |= ctx.observe(ip, Some(&mac.to_string()));
+    }
+    any_new
+}
+
+/// Final merge of the v6 scan: apply the capture's NS/NA snapshot —
+/// filling missing MACs AND inserting hosts first seen via NDP during the
+/// settle window — then fill MACs still missing from the kernel neighbor
+/// cache, which never registers hosts. Returns the merged entries.
+#[cfg(target_os = "linux")]
+fn finalize_v6_result(
+    ctx: &ScanCtx<Ipv6Addr>,
+    nd_snapshot: BTreeMap<Ipv6Addr, MacAddr>,
+    neighbor_cache: &[(Ipv6Addr, String)],
+) -> Vec<HostEntry> {
+    merge_nd_snapshot(ctx, nd_snapshot);
+    for ip in ctx.table.keys_where(|e| e.mac.is_empty()) {
+        if let Some((_, mac)) = neighbor_cache.iter().find(|(cache_ip, _)| *cache_ip == ip) {
+            ctx.table.fill_mac(ip, mac);
+        }
+    }
+    ctx.table.entries()
+}
+
+/// Full host-discovery scan of an IPv6 range (see [`scan_v6`]).
+pub async fn scan_hosts_v6(
+    cidr: &Ipv6Cidr,
+    interface: &NetworkInterface,
+    options: &DiscoveryOptions,
+) -> Result<Vec<HostEntry>> {
+    scan_v6(cidr, interface, options, Arc::new(|_| {})).await
+}
+
+/// Blocking ND retry rounds: before each round (after a gap) solicit the
+/// `targets` that have no captured MAC yet. Stops early on `stop`.
+#[cfg(target_os = "linux")]
+fn nd_retry_rounds(
+    interface: &NetworkInterface,
+    targets: &[Ipv6Addr],
+    captured: &CaptureMap<Ipv6Addr>,
+    stop: &AtomicBool,
+) {
+    for _ in 0..ND_RETRY_ROUNDS {
+        let deadline = Instant::now() + ND_ROUND_GAP;
+        while Instant::now() < deadline {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let pending: Vec<Ipv6Addr> = {
+            let map = lock(captured);
+            targets
+                .iter()
+                .copied()
+                .filter(|ip| !map.contains_key(ip))
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        for ip in pending {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(source) = ndp::pick_source_v6(interface, ip) {
+                ndp::send_nd_solicitation(interface, ip, source);
+            }
+        }
+    }
+}
+
+/// Full host-discovery scan of an IPv6 range. Strategy scales with the
+/// prefix length (plan D2):
+///
+/// - prefix >= [`V6_ENUM_MAX_PREFIX`] (at most 256 hosts): enumerate and
+///   ICMPv6-ping every address (see [`ping_sweep_v6`]);
+/// - shorter prefixes: neighbor-discovery mode — ICMPv6 multicast echo to
+///   ff02::1 (all nodes) and ff02::2 (all routers) scoped to the
+///   interface (Linux only), merged with passively captured NS/NA and the
+///   kernel IPv6 neighbor cache ([`read_ipv6_neighbor_cache`]); off-Linux
+///   the neighbor-cache read is the only source and returns empty.
+///
+/// MAC resolution mirrors the v4 flow (plan D3): an NDP capture (Linux
+/// only) records NS/NA in both modes, every alive host is ND-solicited
+/// (retried in rounds while it has no MAC), and the kernel neighbor cache
+/// is the fallback. Hostnames: system reverse DNS per host plus one batched
+/// mDNS (ip6.arpa) lookup for hosts still unnamed. Vendors come from the
+/// MAC OUI.
+async fn scan_v6(
+    cidr: &Ipv6Cidr,
+    interface: &NetworkInterface,
+    options: &DiscoveryOptions,
+    emit: EventSink,
+) -> Result<Vec<HostEntry>> {
+    let start = Instant::now();
+    let ctx: ScanCtx<Ipv6Addr> = ScanCtx::new(
+        emit.clone(),
+        real_hostname_resolver(),
+        real_mdns_resolver(interface.index),
+    );
+    #[cfg(target_os = "linux")]
+    let stop = StopOnDrop::new();
+
+    // -- NS/NA capture on the datalink channel (Linux only), running
+    // alongside the sweep in both modes
+    #[cfg(target_os = "linux")]
+    let listener = NdListener::start_nd(interface)?;
+    #[cfg(target_os = "linux")]
+    let mut seen: HashSet<Ipv6Addr> = HashSet::new();
+    // merge newly captured NS/NA (returns whether a new host appeared)
+    #[cfg(target_os = "linux")]
+    let mut merge_nd =
+        |ctx: &ScanCtx<Ipv6Addr>| merge_nd_snapshot(ctx, listener.take_new(&mut seen));
+
+    if cidr.network_length() >= V6_ENUM_MAX_PREFIX {
+        // -- small range: unicast ping every address and ND-solicit each
+        // alive host once (retried in rounds during the settle phase)
+        let total = 1u64 << (128 - u32::from(cidr.network_length()));
+        let progress = Arc::new(Progress::new(total, emit.clone()));
+        progress.start();
+        let sweep_ctx = ctx.clone();
+        #[cfg(target_os = "linux")]
+        let interface_for_sweep = interface.clone();
+        let sweep = ping_sweep_v6_with(
+            cidr,
+            interface,
+            options.ping_timeout,
+            options.concurrency,
+            move |event| match event {
+                PingEvent::Alive(IpAddr::V6(ip)) => {
+                    sweep_ctx.observe(ip, None);
+                    #[cfg(target_os = "linux")]
+                    if let Some(source) = ndp::pick_source_v6(&interface_for_sweep, ip) {
+                        let intf = interface_for_sweep.clone();
+                        tokio::task::spawn_blocking(move || {
+                            ndp::send_nd_solicitation(&intf, ip, source)
+                        });
+                    }
+                }
+                PingEvent::Alive(IpAddr::V4(_)) => {}
+                PingEvent::Done => progress.tick(),
+            },
+            default_raw_ping(),
+        );
+        #[cfg(target_os = "linux")]
+        with_ticks(sweep, || {
+            merge_nd(&ctx);
+        })
+        .await?;
+        #[cfg(not(target_os = "linux"))]
+        sweep.await?;
+    } else {
+        // -- large range: ICMPv6 multicast echo scoped to the interface.
+        // Raw ICMPv6 multicast ping is Linux-only; off-Linux this mode
+        // keeps only the neighbor cache read below (which returns empty
+        // there).
+        let progress = Progress::new(1, emit.clone());
+        progress.start();
+        #[cfg(target_os = "linux")]
+        {
+            let interface_index = interface.index;
+            let window = options.ping_timeout;
+            let echo =
+                tokio::task::spawn_blocking(move || ping6::multicast_echo(interface_index, window));
+            let echo_hosts = match with_ticks(echo, || {
+                merge_nd(&ctx);
+            })
+            .await
+            .map_err(|e| eyre!("Multicast ping task failed: {e}"))?
+            {
+                Ok(found) => found,
+                // abort with the clear root-required error, consistent
+                // with the NDP capture error path (`?`) above
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(root_required_abort_error());
+                }
+                // other setup failures keep the tolerant behavior: the
+                // scan continues with NS/NA capture and the kernel
+                // neighbor cache as sources
+                Err(e) => {
+                    log::warn!("ICMPv6 multicast echo setup failed: {e}");
+                    Vec::new()
+                }
+            };
+            for ip in echo_hosts {
+                ctx.observe(ip, None);
+            }
+        }
+        progress.tick();
+    }
+    // -- hook: merge passively captured NS/NA into the host map. Peers
+    // resolving our source address (e.g. while answering the multicast
+    // echo) emit solicitations carrying their MAC — hosts that never
+    // answer pings are discovered this way.
+    #[cfg(target_os = "linux")]
+    merge_nd(&ctx);
+
+    // -- settle: ND retry rounds for hosts without MAC, then wait until
+    // NS/NA go quiet (bounded); mDNS batch for hosts unnamed so far
+    emit(DiscoveryEvent::Settling);
+    let first_batch = ctx.unnamed_except(&[]);
+    ctx.kick_mdns(&first_batch);
+    #[cfg(target_os = "linux")]
+    {
+        let targets = ctx.table.keys_where(|e| e.mac.is_empty());
+        if !targets.is_empty() {
+            let interface = interface.clone();
+            let captured = listener.shared_map();
+            let stop_flag = stop.flag();
+            let retries = tokio::task::spawn_blocking(move || {
+                nd_retry_rounds(&interface, &targets, &captured, &stop_flag)
+            });
+            let _ = with_ticks(retries, || {
+                merge_nd(&ctx);
+            })
+            .await;
+        }
+        settle(options.settle_time, SETTLE_QUIET, || merge_nd(&ctx)).await;
+    }
+    ctx.kick_mdns(&ctx.unnamed_except(&first_batch));
+    ctx.jobs.wait(DNS_GRACE).await;
+
+    // -- final merge. NS/NA captured during the settle window (freshest
+    // source) fills missing MACs and also INSERTS hosts first seen via
+    // NDP during that window, otherwise late discoveries would be dropped.
+    // The kernel IPv6 neighbor cache (system-wide, filtered to the scanned
+    // interface at read time) is the fallback and only fills MACs of known
+    // hosts.
+    #[cfg(target_os = "linux")]
+    let result = {
+        let result = finalize_v6_result(
+            &ctx,
+            listener.snapshot(),
+            &read_ipv6_neighbor_cache(&interface.name),
+        );
+        listener.stop().await;
+        result
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = ctx.table.entries();
+
+    log::debug!(
+        "scan_hosts_v6: {} hosts in {} ms",
+        result.len(),
+        start.elapsed().as_millis()
+    );
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,6 +1626,7 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
             &cidr,
             &interface,
             Duration::from_millis(5),
+            POOL_SIZE,
             on_event,
             raw_ping,
         )
@@ -584,6 +1661,7 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
             &cidr,
             &interface,
             Duration::from_millis(5),
+            POOL_SIZE,
             on_event,
             raw_ping,
         )
@@ -605,6 +1683,7 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
             &cidr,
             &interface,
             Duration::from_millis(5),
+            POOL_SIZE,
             on_event,
             raw_ping,
         )
@@ -636,6 +1715,59 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
         })
     }
 
+    /// Stub [`MdnsBatchResolver`] answering from a fixed table.
+    fn table_mdns(answers: &[(&str, &str)]) -> MdnsBatchResolver {
+        let answers: HashMap<IpAddr, String> = answers
+            .iter()
+            .map(|(ip, name)| (ip.parse().unwrap(), name.to_string()))
+            .collect();
+        Arc::new(
+            move |ips: Vec<IpAddr>| -> BoxFuture<'static, HashMap<IpAddr, String>> {
+                let found = ips
+                    .iter()
+                    .filter_map(|ip| answers.get(ip).map(|n| (*ip, n.clone())))
+                    .collect();
+                Box::pin(async move { found })
+            },
+        )
+    }
+
+    /// Event sink recording every event.
+    fn recording_sink() -> (EventSink, Arc<Mutex<Vec<DiscoveryEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let sink: EventSink = Arc::new(move |e| sink_events.lock().unwrap().push(e));
+        (sink, events)
+    }
+
+    /// Scan context wired to stubs: recording DNS, fixed mDNS answers,
+    /// recording event sink.
+    fn stub_ctx<K>(
+        kicked: &Arc<Mutex<Vec<IpAddr>>>,
+        mdns: &[(&str, &str)],
+    ) -> (ScanCtx<K>, Arc<Mutex<Vec<DiscoveryEvent>>>)
+    where
+        K: Ord + Copy + Into<IpAddr> + Send + Sync + 'static,
+    {
+        let (sink, events) = recording_sink();
+        (
+            ScanCtx::new(sink, recording_resolver(kicked), table_mdns(mdns)),
+            events,
+        )
+    }
+
+    fn host_events(events: &Arc<Mutex<Vec<DiscoveryEvent>>>) -> Vec<HostEntry> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                DiscoveryEvent::Host(h) => Some(h.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Bounded wait (no real sleeps) until the spawned reverse-DNS task
     /// has performed its first resolver call(s).
     async fn until_kicked(kicked: &Arc<Mutex<Vec<IpAddr>>>, expected: usize) {
@@ -646,6 +1778,273 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
             tokio::task::yield_now().await;
         }
         panic!("resolver was not kicked {expected} time(s)");
+    }
+
+    /// Upsert semantics consumers rely on: one Host event per change with
+    /// the full entry, fill-only fields, no event without a change.
+    #[tokio::test]
+    async fn upsert_emits_full_entry_per_change_and_is_fill_only() {
+        let (sink, events) = recording_sink();
+        let table: HostTable<Ipv4Addr> = HostTable::new(sink, None);
+        let ip = Ipv4Addr::new(192, 168, 1, 7);
+
+        assert!(table.upsert(ip, None, None)); // new host
+        assert!(!table.upsert(ip, None, None)); // nothing changed: no event
+        assert!(!table.upsert(ip, Some("aa:bb:cc:dd:ee:ff"), None));
+        assert!(!table.upsert(ip, Some("11:11:11:11:11:11"), None)); // not overwritten
+        assert!(!table.upsert(ip, None, Some("nas.local")));
+        assert!(!table.upsert(ip, None, Some("other.local"))); // not overwritten
+        assert!(!table.upsert(ip, Some(""), Some(""))); // empty values ignored
+        let other = Ipv4Addr::new(192, 168, 1, 9);
+        table.upsert(other, Some("00:00:00:00:00:00"), None);
+        assert_eq!(table.entries()[1].mac, "", "zero MAC is no MAC");
+
+        let hosts: Vec<HostEntry> = host_events(&events)
+            .into_iter()
+            .filter(|h| h.ip == "192.168.1.7")
+            .collect();
+        assert_eq!(hosts.len(), 3);
+        assert_eq!(hosts[0].mac, "");
+        assert_eq!(hosts[1].mac, "aa:bb:cc:dd:ee:ff");
+        assert_eq!(hosts[1].hostname, "");
+        // later events carry the full current entry
+        assert_eq!(hosts[2].mac, "aa:bb:cc:dd:ee:ff");
+        assert_eq!(hosts[2].hostname, "nas.local");
+
+        // fill_mac never inserts
+        table.fill_mac(Ipv4Addr::new(192, 168, 1, 8), "aa:aa:aa:aa:aa:aa");
+        assert_eq!(table.entries().len(), 2);
+        assert_eq!(host_events(&events).len(), 4);
+    }
+
+    /// The vendor is filled together with the MAC (in the same event).
+    #[tokio::test]
+    async fn upsert_fills_vendor_with_mac() {
+        let Some(oui) = load_oui() else {
+            return; // registry unavailable in this build
+        };
+        let (sink, events) = recording_sink();
+        let table: HostTable<Ipv4Addr> = HostTable::new(sink, Some(oui));
+        let ip = Ipv4Addr::new(10, 0, 0, 1);
+        // 00:00:0c is Cisco's first OUI
+        table.upsert(ip, Some("00:00:0c:12:34:56"), None);
+        let hosts = host_events(&events);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(
+            hosts[0].vendor,
+            vendor_for_mac(oui, "00:00:0c:12:34:56").unwrap_or_default()
+        );
+    }
+
+    /// observe() kicks reverse DNS only for new hosts; the mDNS batch fills
+    /// unnamed hosts only and ignores answers for unknown addresses.
+    #[tokio::test]
+    async fn observe_kicks_dns_once_and_mdns_batch_fills_names() {
+        let kicked = Arc::new(Mutex::new(Vec::<IpAddr>::new()));
+        let (ctx, events) = stub_ctx::<Ipv4Addr>(
+            &kicked,
+            &[("10.0.0.1", "alpha.local"), ("10.0.0.2", "beta.local")],
+        );
+        let a = Ipv4Addr::new(10, 0, 0, 1);
+        let b = Ipv4Addr::new(10, 0, 0, 2);
+        assert!(ctx.observe(a, None));
+        assert!(!ctx.observe(a, Some("aa:bb:cc:dd:ee:01")));
+        assert!(ctx.observe(b, None));
+        ctx.table.upsert(b, None, Some("dns-name.example"));
+        until_kicked(&kicked, 2).await;
+
+        let unnamed = ctx.unnamed_except(&[]);
+        assert_eq!(unnamed, vec![a]);
+        ctx.kick_mdns(&unnamed);
+        ctx.kick_mdns(&[]); // no-op
+        ctx.jobs.wait(Duration::from_secs(5)).await;
+
+        assert_eq!(
+            kicked.lock().unwrap().as_slice(),
+            &[IpAddr::V4(a), IpAddr::V4(b)]
+        );
+        let entries = ctx.table.entries();
+        assert_eq!(entries[0].hostname, "alpha.local");
+        assert_eq!(entries[0].mac, "aa:bb:cc:dd:ee:01");
+        // DNS name kept, mDNS answer for b was never requested
+        assert_eq!(entries[1].hostname, "dns-name.example");
+        // a consumer upserting events by ip ends with the same table
+        let mut upserted: BTreeMap<String, HostEntry> = BTreeMap::new();
+        for host in host_events(&events) {
+            upserted.insert(host.ip.clone(), host);
+        }
+        let from_events: Vec<HostEntry> = upserted.into_values().collect();
+        assert_eq!(format!("{from_events:?}"), format!("{entries:?}"));
+    }
+
+    /// Progress is throttled, starts at 0 and always ends with done == total.
+    #[test]
+    fn progress_is_throttled_and_completes() {
+        let (sink, events) = recording_sink();
+        let progress = Progress::new(1000, sink);
+        progress.start();
+        for _ in 0..1000 {
+            progress.tick();
+        }
+        progress.tick(); // overshoot is ignored
+        let seen: Vec<(u64, u64)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                DiscoveryEvent::Progress { done, total } => Some((*done, *total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seen.first(), Some(&(0, 1000)));
+        assert_eq!(seen.last(), Some(&(1000, 1000)));
+        assert!(
+            seen.len() <= Progress::EVENTS as usize + 2,
+            "{}",
+            seen.len()
+        );
+        assert!(seen.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    /// Cancellation: dropping the job set aborts pending lookups, so they
+    /// never write (or emit) after the scan is gone.
+    #[tokio::test]
+    async fn dropping_dns_jobs_aborts_them() {
+        let jobs = DnsJobs::default();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+        let abort = handle.abort_handle();
+        jobs.push(handle);
+        drop(jobs);
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+        assert!(!finished.load(Ordering::Relaxed));
+    }
+
+    /// The bounded wait aborts lookups exceeding the limit.
+    #[tokio::test]
+    async fn dns_wait_is_bounded() {
+        let jobs = DnsJobs::default();
+        let handle = tokio::spawn(tokio::time::sleep(Duration::from_secs(60)));
+        let abort = handle.abort_handle();
+        jobs.push(handle);
+        jobs.push(tokio::spawn(async {}));
+        let started = Instant::now();
+        jobs.wait(Duration::from_millis(100)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+    }
+
+    /// The settle phase ends once quiet, bounded by the limit.
+    #[tokio::test]
+    async fn settle_ends_when_quiet_or_at_limit() {
+        let quiet = Duration::from_millis(250);
+        let started = Instant::now();
+        settle(Duration::from_secs(5), quiet, || false).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= quiet && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+
+        let started = Instant::now();
+        settle(Duration::from_millis(400), quiet, || true).await; // never quiet
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(3),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn discovery_method_parse_and_defaults() {
+        for method in [
+            DiscoveryMethod::Auto,
+            DiscoveryMethod::Arp,
+            DiscoveryMethod::Icmp,
+            DiscoveryMethod::Both,
+        ] {
+            assert_eq!(
+                method.to_string().parse::<DiscoveryMethod>().unwrap(),
+                method
+            );
+        }
+        assert_eq!(
+            "ARP".parse::<DiscoveryMethod>().unwrap(),
+            DiscoveryMethod::Arp
+        );
+        assert!("tcp".parse::<DiscoveryMethod>().is_err());
+        let options = DiscoveryOptions {
+            ping_timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+        assert_eq!(options.method, DiscoveryMethod::Auto);
+        assert_eq!(options.concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(options.arp_rate_pps, DEFAULT_ARP_RATE_PPS);
+    }
+
+    /// The streaming scan future is `Send` (the TUI spawns and aborts it).
+    #[test]
+    fn scan_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let cidr: IpCidr = "127.0.0.1/32".parse().unwrap();
+        let interface = NetworkInterface {
+            name: "lo".into(),
+            description: String::new(),
+            index: 1,
+            mac: None,
+            ips: vec![],
+            flags: 0,
+        };
+        let options = DiscoveryOptions::default();
+        let future = scan_hosts_with_events(&cidr, &interface, &options, |_| {});
+        assert_send(&future);
+    }
+
+    /// An oversized range is refused before any socket is opened.
+    #[tokio::test]
+    async fn scan_refuses_oversized_v4_range() {
+        let cidr: IpCidr = "10.0.0.0/8".parse().unwrap();
+        let interface = NetworkInterface {
+            name: "none0".into(),
+            description: String::new(),
+            index: 0,
+            mac: None,
+            ips: vec![],
+            flags: 0,
+        };
+        let err = scan_hosts(&cidr, &interface, &DiscoveryOptions::default())
+            .await
+            .expect_err("a /8 must be refused");
+        assert!(err.to_string().contains("enumeration cap"), "{err}");
+    }
+
+    /// The ARP request is sourced from the interface address on the
+    /// target's subnet.
+    #[test]
+    fn arp_request_source_matches_target_subnet() {
+        let interface = NetworkInterface {
+            name: "eth0".into(),
+            description: String::new(),
+            index: 2,
+            mac: Some(MacAddr::new(2, 0, 0, 0, 0, 1)),
+            ips: vec![
+                "10.1.0.1/16".parse().unwrap(),
+                "192.168.1.10/24".parse().unwrap(),
+            ],
+            flags: 0,
+        };
+        let frame = build_arp_request(&interface, Ipv4Addr::new(192, 168, 1, 77)).unwrap();
+        // ARP sender protocol address: ethernet header 14 + offset 14
+        assert_eq!(&frame[28..32], &[192, 168, 1, 10]);
+        assert_eq!(&frame[38..42], &[192, 168, 1, 77]);
+        let frame = build_arp_request(&interface, Ipv4Addr::new(172, 16, 0, 1)).unwrap();
+        assert_eq!(&frame[28..32], &[10, 1, 0, 1]);
     }
 
     /// Direct unit test for `merge_nd_snapshot`: inserts an NDP-only host
@@ -659,30 +2058,15 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
         let known_no_mac: Ipv6Addr = "2001:db8::2".parse().unwrap();
         let ndp_only: Ipv6Addr = "fe80::4242".parse().unwrap();
 
-        let hosts: Arc<Mutex<BTreeMap<Ipv6Addr, HostEntry>>> =
-            Arc::new(Mutex::new(BTreeMap::from([
-                (
-                    known_with_mac,
-                    HostEntry {
-                        ip: known_with_mac.to_string(),
-                        mac: "aa:aa:aa:aa:aa:aa".to_string(),
-                        hostname: "existing.example".to_string(),
-                        vendor: String::new(),
-                    },
-                ),
-                (
-                    known_no_mac,
-                    HostEntry {
-                        ip: known_no_mac.to_string(),
-                        mac: String::new(),
-                        hostname: String::new(),
-                        vendor: String::new(),
-                    },
-                ),
-            ])));
-
         let kicked = Arc::new(Mutex::new(Vec::<IpAddr>::new()));
-        let resolver = recording_resolver(&kicked);
+        let (ctx, events) = stub_ctx::<Ipv6Addr>(&kicked, &[]);
+        ctx.table.upsert(
+            known_with_mac,
+            Some("aa:aa:aa:aa:aa:aa"),
+            Some("existing.example"),
+        );
+        ctx.table.upsert(known_no_mac, None, None);
+        events.lock().unwrap().clear();
 
         let snapshot = BTreeMap::from([
             (
@@ -697,18 +2081,25 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
             ),
         ]);
 
-        merge_nd_snapshot(&hosts, snapshot, &resolver);
+        assert!(merge_nd_snapshot(&ctx, snapshot));
 
         // (a) NDP-only host inserted with its MAC
         // (b) empty MAC of a known host filled
         // (c) existing non-empty MAC not overwritten
         {
-            let guard = hosts.lock().unwrap();
+            let guard = lock(&ctx.table.hosts);
             assert_eq!(guard[&ndp_only].mac, "aa:bb:cc:dd:ee:ff");
             assert_eq!(guard[&known_no_mac].mac, "11:22:33:44:55:66");
             assert_eq!(guard[&known_with_mac].mac, "aa:aa:aa:aa:aa:aa");
             assert_eq!(guard[&known_with_mac].hostname, "existing.example");
         }
+        // one event per changed host, none for the unchanged one
+        let mut changed: Vec<String> = host_events(&events).into_iter().map(|h| h.ip).collect();
+        changed.sort();
+        assert_eq!(
+            changed,
+            vec!["2001:db8::2".to_string(), "fe80::4242".to_string()]
+        );
 
         // (d) reverse DNS kicked exactly for the newly inserted host
         until_kicked(&kicked, 1).await;
@@ -728,30 +2119,10 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
         let late_host: Ipv6Addr = "fe80::4242".parse().unwrap();
         let cache_only: Ipv6Addr = "2001:db8::3".parse().unwrap();
 
-        let hosts: Arc<Mutex<BTreeMap<Ipv6Addr, HostEntry>>> =
-            Arc::new(Mutex::new(BTreeMap::from([
-                (
-                    sweep_host,
-                    HostEntry {
-                        ip: sweep_host.to_string(),
-                        mac: String::new(),
-                        hostname: String::new(),
-                        vendor: String::new(),
-                    },
-                ),
-                (
-                    cache_host,
-                    HostEntry {
-                        ip: cache_host.to_string(),
-                        mac: String::new(),
-                        hostname: String::new(),
-                        vendor: String::new(),
-                    },
-                ),
-            ])));
-
         let kicked = Arc::new(Mutex::new(Vec::<IpAddr>::new()));
-        let resolver = recording_resolver(&kicked);
+        let (ctx, _events) = stub_ctx::<Ipv6Addr>(&kicked, &[]);
+        ctx.table.upsert(sweep_host, None, None);
+        ctx.table.upsert(cache_host, None, None);
 
         let nd_snapshot = BTreeMap::from([
             (sweep_host, MacAddr::new(0x11, 0x22, 0x33, 0x44, 0x55, 0x66)),
@@ -762,7 +2133,7 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
             (cache_only, "33:33:33:33:33:33".to_string()),
         ];
 
-        let result = finalize_v6_result(&hosts, nd_snapshot, &neighbor_cache, &resolver);
+        let result = finalize_v6_result(&ctx, nd_snapshot, &neighbor_cache);
 
         // late NDP-only host inserted into the result with its MAC
         let late = result
@@ -813,511 +2184,4 @@ invalid-line-not-an-address dev eno1 lladdr 11:22:33:44:55:66";
             .expect("::1 should answer");
         assert!(dur < Duration::from_secs(1));
     }
-}
-
-/// Background listener capturing ARP replies on an interface into a shared
-/// map (ip -> mac). Runs on a blocking thread; stop it with [`Self::stop`].
-pub struct ArpListener {
-    interface_name: String,
-    stop_flag: Arc<AtomicBool>,
-    map: Arc<Mutex<BTreeMap<Ipv4Addr, MacAddr>>>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl ArpListener {
-    pub fn start(interface: &NetworkInterface) -> Result<Self> {
-        let config = pnet::datalink::Config {
-            read_timeout: Some(Duration::from_millis(200)),
-            ..Default::default()
-        };
-        let (tx, mut rx) = match pnet::datalink::channel(interface, config) {
-            Ok(Channel::Ethernet(tx, rx)) => (tx, rx),
-            Ok(_) => return Err(eyre!("Unknown or unsupported datalink channel type")),
-            Err(e) => return Err(eyre!("Unable to create datalink channel: {e}")),
-        };
-        drop(tx); // we only read
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let map: Arc<Mutex<BTreeMap<Ipv4Addr, MacAddr>>> = Arc::new(Mutex::new(BTreeMap::new()));
-        let interface_name = interface.name.clone();
-
-        let stop_clone = stop_flag.clone();
-        let map_clone = map.clone();
-        let handle = tokio::task::spawn_blocking(move || {
-            loop {
-                if stop_clone.load(Ordering::Relaxed) {
-                    break;
-                }
-                match rx.next() {
-                    Ok(frame) => {
-                        if let Some(ethernet) = pnet::packet::ethernet::EthernetPacket::new(frame)
-                            && ethernet.get_ethertype() == EtherTypes::Arp
-                            && let Some(arp) = ArpPacket::new(ethernet.payload())
-                            && arp.get_operation() == ArpOperations::Reply
-                        {
-                            let sender_ip = arp.get_sender_proto_addr();
-                            let sender_mac = arp.get_sender_hw_addr();
-                            map_clone.lock().unwrap().insert(sender_ip, sender_mac);
-                        }
-                    }
-                    Err(_) => continue, // read timeout — check stop flag again
-                }
-            }
-        });
-
-        Ok(Self {
-            interface_name,
-            stop_flag,
-            map,
-            handle,
-        })
-    }
-
-    /// MAC observed for `ip`, if any reply has been captured so far.
-    pub fn get(&self, ip: Ipv4Addr) -> Option<MacAddr> {
-        self.map.lock().unwrap().get(&ip).copied()
-    }
-
-    /// Snapshot of all captured (ip, mac) pairs.
-    pub fn snapshot(&self) -> BTreeMap<Ipv4Addr, MacAddr> {
-        self.map.lock().unwrap().clone()
-    }
-
-    /// Signal the listener to stop and wait for its thread to finish.
-    pub async fn stop(self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        let _ = self.handle.await;
-    }
-
-    pub fn interface_name(&self) -> &str {
-        &self.interface_name
-    }
-}
-
-/// Send an ARP request for `ip` now and retry at 1s, 2s and 3s (same
-/// schedule as the TUI), so slow devices still get resolved.
-fn send_arp_with_retries(interface: &NetworkInterface, ip: Ipv4Addr) {
-    let intf = interface.clone();
-    tokio::task::spawn_blocking(move || send_arp_request(&intf, ip));
-
-    for delay_secs in [1u64, 2, 3] {
-        let intf = interface.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            tokio::task::spawn_blocking(move || send_arp_request(&intf, ip));
-        });
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Full headless orchestration (used by the CLI)
-// ---------------------------------------------------------------------------
-
-/// Options for [`scan_hosts`].
-#[derive(Debug, Clone)]
-pub struct DiscoveryOptions {
-    /// Per-ping timeout. Default: 2s (same as the TUI).
-    pub ping_timeout: Duration,
-    /// Extra wait after the sweep for ARP/DNS resolution to settle.
-    /// Default: 5s.
-    pub settle_time: Duration,
-}
-
-impl Default for DiscoveryOptions {
-    fn default() -> Self {
-        Self {
-            ping_timeout: Duration::from_secs(2),
-            settle_time: Duration::from_secs(5),
-        }
-    }
-}
-
-/// Reverse-DNS resolution seam: resolves `ip` to a hostname, `None` when
-/// resolution fails. Production flows pass [`real_hostname_resolver`]
-/// ([`resolve_hostname`] on a blocking thread); tests inject a stub so the
-/// DNS kick is observable without touching a live network.
-type HostnameResolver = Arc<dyn Fn(IpAddr) -> BoxFuture<'static, Option<String>> + Send + Sync>;
-
-/// Production [`HostnameResolver`] — [`resolve_hostname`] boxed for the
-/// seam.
-fn real_hostname_resolver() -> HostnameResolver {
-    Arc::new(|ip: IpAddr| -> BoxFuture<'static, Option<String>> { Box::pin(resolve_hostname(ip)) })
-}
-
-/// Kick off reverse-DNS resolution for `ip` (one retry after 3s when the
-/// first lookup comes back empty), writing the result into the host map.
-/// The resolver arrives through the [`HostnameResolver`] seam so tests can
-/// observe kicks without a live network.
-fn spawn_dns_resolution<K>(
-    hosts: Arc<Mutex<BTreeMap<K, HostEntry>>>,
-    ip: K,
-    resolve: HostnameResolver,
-) -> tokio::task::JoinHandle<()>
-where
-    K: Ord + Copy + Into<IpAddr> + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut hostname = (resolve)(ip.into()).await.unwrap_or_default();
-        if hostname.is_empty() {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            hostname = (resolve)(ip.into()).await.unwrap_or_default();
-        }
-        if !hostname.is_empty()
-            && let Some(entry) = hosts.lock().unwrap().get_mut(&ip)
-        {
-            entry.hostname = hostname;
-        }
-    })
-}
-
-/// Reverse-DNS lookups still running for a scan, so the result can wait
-/// for them (bounded) instead of dropping late hostnames.
-#[derive(Default)]
-struct DnsJobs(Mutex<Vec<tokio::task::JoinHandle<()>>>);
-
-impl DnsJobs {
-    fn push(&self, job: tokio::task::JoinHandle<()>) {
-        self.0.lock().unwrap().push(job);
-    }
-
-    /// Wait until every lookup has finished or `limit` has elapsed.
-    async fn wait(&self, limit: Duration) {
-        let jobs = std::mem::take(&mut *self.0.lock().unwrap());
-        let _ = tokio::time::timeout(limit, join_all(jobs)).await;
-    }
-}
-
-/// Upper bound on waiting for reverse-DNS lookups after the settle time: a
-/// lookup is system DNS + mDNS (1.5s), retried once after 3s.
-const DNS_GRACE: Duration = Duration::from_secs(10);
-
-/// Register a live host in the shared host map (if new) and kick off
-/// reverse-DNS resolution with one retry at 3s if empty. Shared by the v4
-/// and v6 discovery flows.
-fn register_alive_host<K>(hosts: Arc<Mutex<BTreeMap<K, HostEntry>>>, ip: K, jobs: &DnsJobs)
-where
-    K: Ord + Copy + Into<IpAddr> + Send + 'static,
-{
-    hosts
-        .lock()
-        .unwrap()
-        .entry(ip)
-        .or_insert_with(|| HostEntry {
-            ip: ip.into().to_string(),
-            mac: String::new(),
-            hostname: String::new(),
-            vendor: String::new(),
-        });
-
-    jobs.push(spawn_dns_resolution(hosts, ip, real_hostname_resolver()));
-}
-
-/// Full host-discovery scan of a CIDR range (v4 or v6). Dispatches to the
-/// version-specific flow; both return hosts sorted by IP.
-pub async fn scan_hosts(
-    cidr: &IpCidr,
-    interface: &NetworkInterface,
-    options: &DiscoveryOptions,
-) -> Result<Vec<HostEntry>> {
-    match cidr {
-        IpCidr::V4(cidr) => scan_hosts_v4(cidr, interface, options).await,
-        IpCidr::V6(cidr) => scan_hosts_v6(cidr, interface, options).await,
-    }
-}
-
-/// Full host-discovery scan of an IPv4 range:
-/// ICMP ping sweep -> ARP resolution (with retries + kernel cache fallback)
-/// -> reverse DNS -> OUI vendor lookup. Returns hosts sorted by IP.
-pub async fn scan_hosts_v4(
-    cidr: &Ipv4Cidr,
-    interface: &NetworkInterface,
-    options: &DiscoveryOptions,
-) -> Result<Vec<HostEntry>> {
-    let start = Instant::now();
-    // -- refuse oversized ranges before opening any raw socket
-    crate::utils::check_cidr_cap(IpCidr::V4(*cidr))?;
-    let oui = load_oui();
-
-    let listener = ArpListener::start(interface)?;
-
-    let hosts: Arc<Mutex<BTreeMap<Ipv4Addr, HostEntry>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let dns_jobs = Arc::new(DnsJobs::default());
-
-    let hosts_for_sweep = hosts.clone();
-    let jobs_for_sweep = dns_jobs.clone();
-    let interface_for_sweep = interface.clone();
-    ping_sweep(cidr, options.ping_timeout, move |event| match event {
-        PingEvent::Alive(IpAddr::V4(ip)) => {
-            register_alive_host(hosts_for_sweep.clone(), ip, &jobs_for_sweep);
-
-            // -- ARP resolution with the usual retry schedule
-            send_arp_with_retries(&interface_for_sweep, ip);
-        }
-        PingEvent::Alive(IpAddr::V6(_)) => {}
-        PingEvent::Done => {}
-    })
-    .await?;
-
-    // -- give ARP retries (up to 3s) a chance to settle, then let reverse-DNS
-    // lookups still in flight finish (bounded) so late hostnames are kept
-    tokio::time::sleep(options.settle_time).await;
-    dns_jobs.wait(DNS_GRACE).await;
-
-    // -- kernel ARP cache fallback for MACs we did not capture directly
-    let arp_cache = read_arp_cache();
-    let listener_map = listener.snapshot();
-
-    let mut result: Vec<HostEntry> = hosts.lock().unwrap().values().cloned().collect();
-    for entry in &mut result {
-        let ip: Ipv4Addr = entry.ip.parse().unwrap();
-
-        if entry.mac.is_empty() {
-            if let Some(mac) = listener_map.get(&ip) {
-                entry.mac = mac.to_string();
-            } else if let Some((_, mac)) =
-                arp_cache.iter().find(|(cache_ip, _)| *cache_ip == entry.ip)
-            {
-                entry.mac = mac.clone();
-            }
-        }
-
-        if let (Some(oui), false) = (oui, entry.mac.is_empty()) {
-            entry.vendor = vendor_for_mac(oui, &entry.mac).unwrap_or_default();
-        }
-    }
-
-    listener.stop().await;
-
-    log::debug!(
-        "scan_hosts: {} hosts in {} ms",
-        result.len(),
-        start.elapsed().as_millis()
-    );
-
-    result.sort_by(|a, b| {
-        let a_ip: IpAddr = a.ip.parse().unwrap();
-        let b_ip: IpAddr = b.ip.parse().unwrap();
-        a_ip.cmp(&b_ip)
-    });
-
-    Ok(result)
-}
-
-/// Merge an (ip, mac) snapshot into the v6 host map: fills missing MACs of
-/// known hosts and registers hosts only seen via NDP so far (kicking off
-/// their reverse-DNS resolution through the [`HostnameResolver`] seam).
-/// Used at the mid-scan neighbor-discovery hook and in the final merge
-/// ([`finalize_v6_result`]) of [`scan_hosts_v6`]. Linux only — the
-/// `NdpListener` is the only source of such snapshots.
-#[cfg(target_os = "linux")]
-fn merge_nd_snapshot(
-    hosts: &Arc<Mutex<BTreeMap<Ipv6Addr, HostEntry>>>,
-    snapshot: BTreeMap<Ipv6Addr, MacAddr>,
-    resolve: &HostnameResolver,
-) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut new_hosts = Vec::new();
-    {
-        let mut hosts_guard = hosts.lock().unwrap();
-        for (ip, mac) in snapshot {
-            match hosts_guard.entry(ip) {
-                std::collections::btree_map::Entry::Occupied(mut occupied) => {
-                    if occupied.get().mac.is_empty() {
-                        occupied.get_mut().mac = mac.to_string();
-                    }
-                }
-                std::collections::btree_map::Entry::Vacant(vacant) => {
-                    vacant.insert(HostEntry {
-                        ip: ip.to_string(),
-                        mac: mac.to_string(),
-                        hostname: String::new(),
-                        vendor: String::new(),
-                    });
-                    new_hosts.push(ip);
-                }
-            }
-        }
-    }
-    new_hosts
-        .into_iter()
-        .map(|ip| spawn_dns_resolution(hosts.clone(), ip, resolve.clone()))
-        .collect()
-}
-
-/// Final merge for [`scan_hosts_v6`]: apply the listener's NS/NA snapshot
-/// to the host map — filling missing MACs AND inserting hosts first seen
-/// via NDP during the settle window (kicking off their reverse-DNS
-/// resolution) — then collect the merged entries. MACs still missing are
-/// filled from the kernel neighbor cache, which never registers hosts.
-/// Linux only — the `NdpListener` snapshot is the NDP source.
-#[cfg(target_os = "linux")]
-fn finalize_v6_result(
-    hosts: &Arc<Mutex<BTreeMap<Ipv6Addr, HostEntry>>>,
-    nd_snapshot: BTreeMap<Ipv6Addr, MacAddr>,
-    neighbor_cache: &[(Ipv6Addr, String)],
-    resolve: &HostnameResolver,
-) -> Vec<HostEntry> {
-    let _late_lookups = merge_nd_snapshot(hosts, nd_snapshot, resolve);
-
-    let mut result: Vec<HostEntry> = hosts.lock().unwrap().values().cloned().collect();
-    for entry in &mut result {
-        if entry.mac.is_empty()
-            && let Ok(ip) = entry.ip.parse::<Ipv6Addr>()
-            && let Some((_, mac)) = neighbor_cache.iter().find(|(cache_ip, _)| *cache_ip == ip)
-        {
-            entry.mac = mac.clone();
-        }
-    }
-    result
-}
-
-/// Full host-discovery scan of an IPv6 range. Strategy scales with the
-/// prefix length (plan D2):
-///
-/// - prefix >= [`V6_ENUM_MAX_PREFIX`] (at most 256 hosts): enumerate and
-///   ICMPv6-ping every address (see [`ping_sweep_v6`]);
-/// - shorter prefixes: neighbor-discovery mode — ICMPv6 multicast echo to
-///   ff02::1 (all nodes) and ff02::2 (all routers) scoped to the
-///   interface (Linux only), merged with passively captured NS/NA and the
-///   kernel IPv6 neighbor cache ([`read_ipv6_neighbor_cache`]); off-Linux
-///   the neighbor-cache read is the only source and returns empty.
-///
-/// MAC resolution mirrors the v4 flow (plan D3): an `NdpListener` (Linux
-/// only) captures NS/NA on the datalink channel in both modes, every
-/// alive host is ND-solicited with retries, and the kernel neighbor cache
-/// is the fallback. Vendors come from the MAC OUI.
-pub async fn scan_hosts_v6(
-    cidr: &Ipv6Cidr,
-    interface: &NetworkInterface,
-    options: &DiscoveryOptions,
-) -> Result<Vec<HostEntry>> {
-    let start = Instant::now();
-    let oui = load_oui();
-
-    let hosts: Arc<Mutex<BTreeMap<Ipv6Addr, HostEntry>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let dns_jobs = Arc::new(DnsJobs::default());
-
-    // -- NS/NA capture on the datalink channel (Linux only), running
-    // alongside the sweep in both modes
-    #[cfg(target_os = "linux")]
-    let listener = ndp::NdpListener::start(interface)?;
-
-    if cidr.network_length() >= V6_ENUM_MAX_PREFIX {
-        // -- small range: unicast ping every address and ND-solicit each
-        // alive host (mirrors the v4 ARP retries in `scan_hosts_v4`)
-        let hosts_for_sweep = hosts.clone();
-        let jobs_for_sweep = dns_jobs.clone();
-        #[cfg(target_os = "linux")]
-        let interface_for_sweep = interface.clone();
-        ping_sweep_v6(
-            cidr,
-            interface,
-            options.ping_timeout,
-            move |event| match event {
-                PingEvent::Alive(IpAddr::V6(ip)) => {
-                    register_alive_host(hosts_for_sweep.clone(), ip, &jobs_for_sweep);
-
-                    // -- ND resolution with the usual retry schedule
-                    #[cfg(target_os = "linux")]
-                    {
-                        if let Some(source_addr) = ndp::pick_source_v6(&interface_for_sweep, ip) {
-                            ndp::send_nd_with_retries(&interface_for_sweep, ip, source_addr);
-                        }
-                    }
-                }
-                PingEvent::Alive(IpAddr::V4(_)) => {}
-                PingEvent::Done => {}
-            },
-        )
-        .await?;
-    } else {
-        // -- large range: ICMPv6 multicast echo scoped to the interface.
-        // Raw ICMPv6 multicast ping is Linux-only; off-Linux this mode
-        // keeps only the neighbor cache read below (which returns empty
-        // there).
-        #[cfg(target_os = "linux")]
-        {
-            let interface_index = interface.index;
-            let window = options.ping_timeout;
-            let echo_hosts = match tokio::task::spawn_blocking(move || {
-                ping6::multicast_echo(interface_index, window)
-            })
-            .await
-            .map_err(|e| eyre!("Multicast ping task failed: {e}"))?
-            {
-                Ok(found) => found,
-                // abort with the clear root-required error, consistent
-                // with the NdpListener error path (`?`) above
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Err(root_required_abort_error());
-                }
-                // other setup failures keep the tolerant behavior: the
-                // scan continues with NS/NA capture and the kernel
-                // neighbor cache as sources
-                Err(e) => {
-                    log::warn!("ICMPv6 multicast echo setup failed: {e}");
-                    Vec::new()
-                }
-            };
-            for ip in echo_hosts {
-                register_alive_host(hosts.clone(), ip, &dns_jobs);
-            }
-
-            // -- hook: merge passively captured NS/NA into the host map.
-            // Peers resolving our source address (e.g. while answering the
-            // multicast echo) emit solicitations carrying their MAC — hosts
-            // that never answer multicast pings are discovered this way.
-            let nd_map = listener.snapshot();
-            for job in merge_nd_snapshot(&hosts, nd_map, &real_hostname_resolver()) {
-                dns_jobs.push(job);
-            }
-        }
-    }
-
-    // -- give ND retries a chance to settle; hosts first seen via NS/NA in
-    // that window get their reverse-DNS lookup now, then in-flight lookups
-    // may finish (bounded) so late hostnames are kept
-    tokio::time::sleep(options.settle_time).await;
-    #[cfg(target_os = "linux")]
-    for job in merge_nd_snapshot(&hosts, listener.snapshot(), &real_hostname_resolver()) {
-        dns_jobs.push(job);
-    }
-    dns_jobs.wait(DNS_GRACE).await;
-
-    // -- final merge. NS/NA captured during the settle window (freshest
-    // source) fills missing MACs and must also INSERT hosts first seen via
-    // NDP during that window, otherwise late discoveries would be dropped.
-    // The kernel IPv6 neighbor cache (system-wide, filtered to the scanned
-    // interface at read time) is the fallback and only fills MACs of known
-    // hosts.
-    #[cfg(target_os = "linux")]
-    let mut result = finalize_v6_result(
-        &hosts,
-        listener.snapshot(),
-        &read_ipv6_neighbor_cache(&interface.name),
-        &real_hostname_resolver(),
-    );
-    #[cfg(not(target_os = "linux"))]
-    let mut result: Vec<HostEntry> = hosts.lock().unwrap().values().cloned().collect();
-    for entry in &mut result {
-        if let (Some(oui), false) = (oui, entry.mac.is_empty()) {
-            entry.vendor = vendor_for_mac(oui, &entry.mac).unwrap_or_default();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    listener.stop().await;
-
-    log::debug!(
-        "scan_hosts_v6: {} hosts in {} ms",
-        result.len(),
-        start.elapsed().as_millis()
-    );
-
-    result.sort_by(|a, b| {
-        let a_ip: IpAddr = a.ip.parse().unwrap();
-        let b_ip: IpAddr = b.ip.parse().unwrap();
-        a_ip.cmp(&b_ip)
-    });
-
-    Ok(result)
 }

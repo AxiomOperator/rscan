@@ -2,19 +2,127 @@
 //!
 //! Ported from `src/components/ports.rs` (TUI-only) so both the TUI and the
 //! CLI share the same scan logic.
+//!
+//! Entry points:
+//! - [`scan_ports`]: connect or SYN scan, selected by [`PortScanOptions`];
+//! - [`detect_services`]: banner / HTTP / TLS detection on open ports
+//!   (see [`super::services`]);
+//! - [`all_ports`]: the `--ports all` list (1..=65535); the default list
+//!   stays [`crate::enums::COMMON_PORTS`];
+//! - [`scan_tcp_ports`] / [`scan_tcp_ports_scoped`]: the plain connect scan.
 
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use color_eyre::eyre::Result;
 use futures::stream::{self, StreamExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc::UnboundedSender;
+
+pub use super::services::{DEFAULT_DETECT_TIMEOUT, PortService, sanitize_banner, service_name};
 
 /// Default concurrency for TCP connect scans (same as the TUI).
 pub const POOL_SIZE: usize = 64;
 
 /// Default per-port connect timeout (same as the TUI).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How ports are probed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanTechnique {
+    /// Full TCP connect (unprivileged, works for IPv4 and IPv6).
+    #[default]
+    Connect,
+    /// Half-open SYN scan over a raw IPv4 socket (Linux, needs root or
+    /// CAP_NET_RAW). IPv6 targets silently use [`ScanTechnique::Connect`].
+    Syn,
+}
+
+/// Options for [`scan_ports`].
+#[derive(Debug, Clone)]
+pub struct PortScanOptions {
+    pub technique: ScanTechnique,
+    /// Connect scan: concurrent connections. SYN scan: SYNs per burst
+    /// (one burst every [`super::syn::BURST_INTERVAL`], i.e. the rate limit).
+    pub concurrency: usize,
+    /// Connect scan: per-port connect timeout. SYN scan: how long each
+    /// round waits for late replies after its last SYN.
+    pub timeout: Duration,
+    /// Hint for callers: run [`detect_services`] on the open ports
+    /// afterwards. [`scan_ports`] itself does not look at it.
+    pub detect_services: bool,
+}
+
+impl Default for PortScanOptions {
+    /// Connect scan, [`POOL_SIZE`] concurrency, [`DEFAULT_TIMEOUT`], no
+    /// service detection (the historical behaviour).
+    fn default() -> Self {
+        Self {
+            technique: ScanTechnique::Connect,
+            concurrency: POOL_SIZE,
+            timeout: DEFAULT_TIMEOUT,
+            detect_services: false,
+        }
+    }
+}
+
+/// Every TCP port, 1..=65535 (for `--ports all`).
+pub fn all_ports() -> Vec<u16> {
+    (1..=u16::MAX).collect()
+}
+
+/// Scan `ports` on `ip` with the technique in `options`; returns the open
+/// ports sorted ascending. Open ports are also streamed to `on_open` as
+/// they are found.
+///
+/// `scope_id` is the interface index for link-local IPv6 targets (ignored
+/// for IPv4). A SYN scan of an IPv6 target falls back to a connect scan.
+///
+/// Errors only come from the SYN scan: without raw-socket privileges the
+/// error satisfies [`is_permission_denied`], so callers can retry with
+/// [`ScanTechnique::Connect`]; on non-Linux platforms it is `Unsupported`.
+pub async fn scan_ports(
+    ip: IpAddr,
+    scope_id: Option<u32>,
+    ports: &[u16],
+    options: &PortScanOptions,
+    on_open: Option<UnboundedSender<u16>>,
+) -> Result<Vec<u16>> {
+    let concurrency = options.concurrency.max(1);
+    match (options.technique, ip) {
+        (ScanTechnique::Syn, IpAddr::V4(v4)) => {
+            super::syn::syn_scan(v4, ports, concurrency, options.timeout, on_open).await
+        }
+        _ => Ok(
+            scan_tcp_ports_scoped(ip, scope_id, ports, concurrency, options.timeout, on_open).await,
+        ),
+    }
+}
+
+/// True when `err` (from [`scan_ports`]) means the SYN scan lacked
+/// raw-socket privileges (EPERM/EACCES) — fall back to a connect scan.
+pub fn is_permission_denied(err: &color_eyre::eyre::Report) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
+/// Detect services on `open_ports` of `ip`: IANA name, passive banner,
+/// HTTP status/`Server:` header and TLS certificate names. Each probe is
+/// bounded by `timeout` (use [`DEFAULT_DETECT_TIMEOUT`], 1.5 s) and a small
+/// byte budget; at most 16 ports are probed at once. Results are sorted by
+/// port and contain one entry per input port; this never fails.
+pub async fn detect_services(
+    ip: IpAddr,
+    scope_id: Option<u32>,
+    open_ports: &[u16],
+    timeout: Duration,
+) -> Vec<PortService> {
+    super::services::detect_services(ip, scope_id, open_ports, timeout).await
+}
 
 /// TCP connect-scan the given ports on `ip`, returning the open ports
 /// sorted ascending. Open ports are appended as they are found; pass a
@@ -145,6 +253,59 @@ mod tests {
         assert_eq!(found, vec![open_port]);
 
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn scan_ports_connect_and_v6_syn_fallback() {
+        let (listener, open_port) = ephemeral_listener("127.0.0.1");
+        let closed = closed_port("127.0.0.1");
+        let options = PortScanOptions {
+            timeout: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let found = scan_ports(
+            "127.0.0.1".parse().unwrap(),
+            None,
+            &[open_port, closed],
+            &options,
+            Some(tx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, vec![open_port]);
+        assert_eq!(rx.recv().await, Some(open_port));
+        drop(listener);
+
+        // -- SYN on IPv6 falls back to connect (no privileges needed)
+        let (listener, open_port) = ephemeral_listener("::1");
+        let options = PortScanOptions {
+            technique: ScanTechnique::Syn,
+            ..options
+        };
+        let found = scan_ports("::1".parse().unwrap(), None, &[open_port], &options, None)
+            .await
+            .unwrap();
+        assert_eq!(found, vec![open_port]);
+        drop(listener);
+    }
+
+    #[test]
+    fn all_ports_covers_full_range() {
+        let ports = all_ports();
+        assert_eq!(ports.len(), 65535);
+        assert_eq!(ports.first(), Some(&1));
+        assert_eq!(ports.last(), Some(&65535));
+    }
+
+    #[test]
+    fn permission_denied_is_recognised() {
+        let err: color_eyre::eyre::Report =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "nope").into();
+        assert!(is_permission_denied(&err));
+        assert!(is_permission_denied(&err.wrap_err("SYN scan failed")));
+        let other: color_eyre::eyre::Report = std::io::Error::other("x").into();
+        assert!(!is_permission_denied(&other));
     }
 
     #[test]

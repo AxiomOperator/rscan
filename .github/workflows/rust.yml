@@ -44,6 +44,51 @@ jobs:
     - name: Run tests
       run: cargo test --verbose
 
+  # End-to-end tests in a private virtual network (tests/e2e/netns.sh).
+  # The lab uses an unprivileged user namespace; Ubuntu 24.04 restricts those
+  # via AppArmor, so lift that, and the harness falls back to sudo if needed.
+  #
+  # To quarantine a flaky test, list it in NETSCANNER_E2E_SKIP (comma-separated);
+  # skipped tests still run in the continue-on-error step below.
+  e2e:
+    runs-on: ubuntu-latest
+    env:
+      NETSCANNER_E2E: "1"
+      NETSCANNER_E2E_SKIP: ""
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install system dependencies
+      run: sudo apt-get update && sudo apt-get install -y libpcap-dev libcap2-bin uidmap iproute2 util-linux python3
+
+    - name: Allow unprivileged user namespaces
+      run: |
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+
+    - name: Build
+      run: cargo test --test e2e --no-run
+
+    - name: E2E tests
+      run: cargo test --test e2e -- --nocapture
+
+    - name: E2E tests allowed to fail (NETSCANNER_E2E_SKIP)
+      if: env.NETSCANNER_E2E_SKIP != ''
+      continue-on-error: true
+      run: |
+        IFS=, read -ra skipped <<< "$NETSCANNER_E2E_SKIP"
+        for t in "${skipped[@]}"; do
+          NETSCANNER_E2E_SKIP= cargo test --test e2e -- --nocapture --exact "$t"
+        done
+
+    - name: Upload e2e logs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: e2e-logs
+        path: target/tmp/e2e/
+        if-no-files-found: ignore
+
   package:
     needs: [ lint, test ]
     runs-on: ubuntu-latest
@@ -71,8 +116,5 @@ jobs:
         name: netscanner_${{ env.PKG_VERSION }}_amd64.deb
         path: target/debian/*.deb
 
-    - name: Release
-      uses: softprops/action-gh-release@v2
-      if: startsWith(github.ref, 'refs/tags/')
-      with:
-          files: target/debian/*.deb
+    # GitHub releases (binaries, .deb, SHA256SUMS) are published by
+    # release.yml on v* tags; this job only keeps the .deb as a CI artifact.

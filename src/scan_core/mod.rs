@@ -4,6 +4,10 @@
 //! data — no ratatui, no `Action` channels. The TUI components and the CLI
 //! subcommands both call into this module.
 
+/// ARP-first IPv4 discovery: on-link detection, method planning, ARP rounds.
+pub mod arp;
+/// Passive datalink capture (ARP replies, NDP) with stop-on-drop.
+pub mod capture;
 pub mod discovery;
 pub mod interfaces;
 /// Linux-only: NDP (NS/NA) datalink capture and solicitation injection for
@@ -16,6 +20,8 @@ pub mod oui;
 #[cfg(target_os = "linux")]
 pub mod ping6;
 pub mod ports;
+pub mod services;
+pub mod syn;
 pub mod wifi;
 
 use serde::Serialize;
@@ -89,6 +95,11 @@ pub struct PortEntry {
     pub ip: String,
     pub hostname: String,
     pub ports: Vec<u16>,
+    /// Service detection results for the open ports (only when detection
+    /// ran). Additive JSON field, omitted when empty — `schema_version`
+    /// stays 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ports::PortService>,
 }
 
 /// A network interface (`netscanner interfaces`).

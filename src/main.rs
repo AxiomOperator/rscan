@@ -1,5 +1,6 @@
 pub mod action;
 pub mod app;
+pub mod capture;
 pub mod cli;
 pub mod cli_output;
 pub mod components;

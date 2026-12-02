@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::Component;
 use crate::{
     action::Action,
+    capture::names::NameTable,
     enums::{PacketTypeEnum, PacketsInfoTypesEnum, TabsEnum},
     layout::{HORIZONTAL_CONSTRAINTS, get_vertical_layout},
     tui::Frame,
@@ -52,6 +53,9 @@ pub struct Sniffer {
     total_download: f64,
     total_upload: f64,
     active_inft_ips: Vec<IpNetwork>,
+    /// Host names learned passively from captured DNS answers, TLS SNI and
+    /// HTTP Host headers, shown next to the IPs.
+    learned_names: NameTable,
 }
 
 impl Default for Sniffer {
@@ -74,6 +78,7 @@ impl Sniffer {
             total_download: 0.0,
             total_upload: 0.0,
             active_inft_ips: Vec::new(),
+            learned_names: NameTable::default(),
         }
     }
 
@@ -99,13 +104,15 @@ impl Sniffer {
                 if self.traffic_ips.len() >= MAX_TRAFFIC_IPS {
                     self.evict_smallest();
                 }
-                // Avoid blocking DNS lookup here — set hostname to unknown initially.
-                // Doing blocking lookups per-packet would freeze the event loop.
+                // Avoid blocking DNS lookup here: use a name learned from
+                // captured DNS/SNI traffic, if any. Doing blocking lookups
+                // per-packet would freeze the event loop.
+                let hostname = self.learned_names.get(&ip).unwrap_or("unknown").to_string();
                 self.traffic_ips.push(IPTraffic {
                     ip,
                     download: 0.0,
                     upload: 0.0,
-                    hostname: String::from("unknown"),
+                    hostname,
                 });
                 let index = self.traffic_ips.len() - 1;
                 self.traffic_index.insert(ip, index);
@@ -155,6 +162,16 @@ impl Sniffer {
         }
         if self.is_local_ip(&source) {
             self.total_upload += length;
+        }
+    }
+
+    /// Records a learned name and shows it for an already tracked host.
+    fn learn_name(&mut self, ip: IpAddr, name: &str) {
+        if self.learned_names.insert(ip, name)
+            && let Some(&index) = self.traffic_index.get(&ip)
+            && let Some(t) = self.traffic_ips.get_mut(index)
+        {
+            t.hostname = name.to_string();
         }
     }
 
@@ -337,6 +354,22 @@ impl Component for Sniffer {
             self.active_inft_ips = interface.ips.clone();
         }
 
+        // -- traffic is counted regardless of the packet dump's capture filter
+        if let Action::TrafficSample(source, destination, length, packet_type) = action {
+            self.count_traffic_packet(source, destination, length);
+            match packet_type {
+                PacketTypeEnum::Tcp => self.tcp_sum += length as f64,
+                PacketTypeEnum::Udp => self.udp_sum += length as f64,
+                _ => {}
+            }
+        }
+
+        if let Action::DnsNames(ref names) = action {
+            for (ip, name) in names {
+                self.learn_name(*ip, name);
+            }
+        }
+
         if let Action::PacketDump(_, packet, PacketTypeEnum::Tcp | PacketTypeEnum::Udp) = action {
             self.process_packet(packet);
         }
@@ -415,6 +448,7 @@ mod tests {
             destination_port: 5353,
             length: 100,
             raw_str: String::new(),
+            app: None,
         }));
         // -- v6 TCP packet dst -> src
         sniffer.process_packet(PacketsInfoTypesEnum::Tcp(TCPPacketInfo {
@@ -425,6 +459,7 @@ mod tests {
             destination_port: 50_000,
             length: 50,
             raw_str: String::new(),
+            app: None,
         }));
 
         assert_eq!(sniffer.udp_sum, 100.0);
@@ -471,5 +506,33 @@ mod tests {
         sniffer.sort_traffic();
         assert_eq!(sniffer.traffic_ips[0].ip, local);
         assert_eq!(sniffer.traffic_index[&local], 0);
+    }
+
+    #[test]
+    fn learned_names_and_filtered_samples() {
+        let mut sniffer = Sniffer::new();
+        let ip = IpAddr::from([93, 184, 216, 34]);
+        let local = IpAddr::from([10, 0, 0, 1]);
+        sniffer
+            .update(Action::TrafficSample(local, ip, 40, PacketTypeEnum::Tcp))
+            .unwrap();
+        assert_eq!(sniffer.tcp_sum, 40.0);
+        assert_eq!(sniffer.traffic_ips.len(), 2);
+        sniffer
+            .update(Action::DnsNames(vec![(ip, "example.com".into())]))
+            .unwrap();
+        let entry = &sniffer.traffic_ips[sniffer.traffic_index[&ip]];
+        assert_eq!(entry.hostname, "example.com");
+        // -- a host first seen after its name was learned gets it immediately
+        let other = IpAddr::from([1, 1, 1, 1]);
+        sniffer
+            .update(Action::DnsNames(vec![(other, "one.one.one.one".into())]))
+            .unwrap();
+        sniffer
+            .update(Action::TrafficSample(local, other, 10, PacketTypeEnum::Udp))
+            .unwrap();
+        assert_eq!(sniffer.udp_sum, 10.0);
+        let entry = &sniffer.traffic_ips[sniffer.traffic_index[&other]];
+        assert_eq!(entry.hostname, "one.one.one.one");
     }
 }

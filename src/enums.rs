@@ -27,6 +27,9 @@ pub struct UDPPacketInfo {
     pub destination_port: u16,
     pub length: usize,
     pub raw_str: String,
+    /// Decoded application-layer summary (DNS query/answer, TLS SNI, HTTP
+    /// request), also appended to `raw_str`.
+    pub app: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +41,9 @@ pub struct TCPPacketInfo {
     pub destination_port: u16,
     pub length: usize,
     pub raw_str: String,
+    /// Decoded application-layer summary (DNS query/answer, TLS SNI, HTTP
+    /// request), also appended to `raw_str`.
+    pub app: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +114,12 @@ pub enum PacketTypeEnum {
     Icmp,
     #[strum(to_string = "ICMP6")]
     Icmp6,
+    /// Packets with a decoded application layer (DNS, TLS SNI, HTTP).
+    #[strum(to_string = "APP")]
+    App,
+    /// Not a packet list: host → names learned from DNS answers / SNI.
+    #[strum(to_string = "NAMES")]
+    Names,
 }
 
 #[derive(Clone, Debug, PartialEq)]

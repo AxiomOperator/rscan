@@ -5,6 +5,7 @@ use serde::{
     de::{self, Deserializer, Visitor},
 };
 use std::fmt;
+use std::net::IpAddr;
 
 use crate::{
     components::{packetdump::ArpPacketData, wifi_interface::WifiConn, wifi_scan::WifiInfo},
@@ -59,6 +60,16 @@ pub enum Action {
     Clear,
     Export,
     ExportData(ExportData),
+    /// Write the packet dump's captured frames to a pcap file.
+    PcapExport,
+    /// Edit the packet dump's (userspace) capture filter expression.
+    CaptureFilterInput,
+    /// Host → name associations learned from captured DNS answers, TLS SNI
+    /// or HTTP Host headers.
+    DnsNames(Vec<(IpAddr, String)>),
+    /// A TCP/UDP packet excluded by the capture filter, still counted by the
+    /// traffic view: source, destination, length, TCP or UDP.
+    TrafficSample(IpAddr, IpAddr, usize, PacketTypeEnum),
 }
 
 impl<'de> Deserialize<'de> for Action {
@@ -94,6 +105,8 @@ impl<'de> Deserialize<'de> for Action {
                     "Right" => Ok(Action::Right),
                     "Tab" => Ok(Action::Tab),
                     "Export" => Ok(Action::Export),
+                    "WritePcap" => Ok(Action::PcapExport),
+                    "CaptureFilter" => Ok(Action::CaptureFilterInput),
                     "JumpDiscovery" => Ok(Action::TabChange(TabsEnum::Discovery)),
                     "JumpPackets" => Ok(Action::TabChange(TabsEnum::Packets)),
                     "JumpPorts" => Ok(Action::TabChange(TabsEnum::Ports)),

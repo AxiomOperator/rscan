@@ -1,0 +1,139 @@
+# Release: on a pushed tag vX.Y.Z (see scripts/release.sh), build binaries
+# for Linux (x86_64, aarch64) and macOS (x86_64, aarch64), the amd64 .deb and
+# SHA256SUMS, and publish them as the GitHub release for the tag.
+#
+# Linux binaries are built on ubuntu-latest with cargo-zigbuild, linking
+# against glibc 2.28 so they run on older distributions (Debian 10+,
+# Ubuntu 20.04+, RHEL 8+). zig also provides the aarch64 cross linker, so no
+# Docker (cross) or arm runner is needed — netscanner has no C dependencies
+# on Linux. macOS binaries are built on macos-latest (Apple silicon); the
+# x86_64 one is cross-compiled there with the native Apple toolchain.
+#
+# This is the only workflow that creates releases (rust.yml only uploads the
+# .deb as a CI artifact).
+name: Release
+
+on:
+  push:
+    tags: [ "v*" ]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Check that the tag matches Cargo.toml
+      id: v
+      run: |
+        version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "netscanner") | .version')"
+        tag="${GITHUB_REF_NAME#v}"
+        if [ "$version" != "$tag" ]; then
+          echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { target: x86_64-unknown-linux-gnu,  os: ubuntu-latest, zig: true }
+        - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest, zig: true }
+        - { target: x86_64-apple-darwin,       os: macos-latest,  zig: false }
+        - { target: aarch64-apple-darwin,      os: macos-latest,  zig: false }
+    runs-on: ${{ matrix.os }}
+    env:
+      ARCHIVE: netscanner-${{ needs.version.outputs.version }}-${{ matrix.target }}
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Add Rust target
+      run: rustup target add ${{ matrix.target }}
+
+    - uses: mlugg/setup-zig@v2
+      if: matrix.zig
+      with:
+        version: 0.14.1
+
+    - uses: taiki-e/install-action@v2
+      if: matrix.zig
+      with:
+        tool: cargo-zigbuild
+
+    - name: Build (zigbuild, glibc 2.28)
+      if: matrix.zig
+      run: cargo zigbuild --release --locked --target ${{ matrix.target }}.2.28
+
+    - name: Build
+      if: ${{ !matrix.zig }}
+      run: cargo build --release --locked --target ${{ matrix.target }}
+
+    - name: Package
+      shell: bash
+      run: |
+        mkdir -p "dist/$ARCHIVE"
+        cp "target/${{ matrix.target }}/release/netscanner" README.md LICENSE "dist/$ARCHIVE/"
+        tar -C dist -czf "dist/$ARCHIVE.tar.gz" "$ARCHIVE"
+        file "dist/$ARCHIVE/netscanner" || true
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.ARCHIVE }}
+        path: dist/${{ env.ARCHIVE }}.tar.gz
+        if-no-files-found: error
+
+  deb:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-deb
+
+    - name: Build Debian package (amd64)
+      run: cargo deb
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: netscanner-deb
+        path: target/debian/*.deb
+        if-no-files-found: error
+
+  release:
+    needs: [ version, binaries, deb ]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
+
+    - name: Checksums
+      working-directory: dist
+      run: |
+        sha256sum -- *.tar.gz *.deb > SHA256SUMS
+        cat SHA256SUMS
+
+    - name: Publish GitHub release
+      uses: softprops/action-gh-release@v2
+      with:
+        name: netscanner ${{ github.ref_name }}
+        generate_release_notes: true
+        fail_on_unmatched_files: true
+        files: |
+          dist/*.tar.gz
+          dist/*.deb
+          dist/SHA256SUMS

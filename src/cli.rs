@@ -263,6 +263,7 @@ async fn run_ports(target: &str, ports_spec: Option<&str>, timeout: u64) -> Resu
         ip: ip.to_string(),
         hostname,
         ports: open_ports,
+        services: Vec::new(),
     })
 }
 
