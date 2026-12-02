@@ -5,6 +5,7 @@ use pnet::datalink::NetworkInterface;
 
 use ratatui::layout::Position;
 use ratatui::{prelude::*, widgets::*};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
@@ -53,6 +54,36 @@ impl From<HostEntry> for ScannedIp {
             hostname: entry.hostname,
             vendor: entry.vendor,
         }
+    }
+}
+
+/// Open ports of a host as reported by the ports tab's scans
+/// ([`Action::PortScanStarted`], [`Action::PortScan`], [`Action::PortScanDone`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HostPorts {
+    ports: Vec<u16>,
+    scanning: bool,
+}
+
+/// Text of the `ports` column: the open ports, ascending; `…` while the
+/// scan runs (with what was found so far), `-` when none are open, empty
+/// while the host waits for its scan.
+fn ports_cell(host: Option<&HostPorts>, spinner: &str) -> String {
+    let Some(host) = host else {
+        return String::new();
+    };
+    let mut ports = host.ports.clone();
+    ports.sort_unstable();
+    let list = ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    match (host.scanning, list.is_empty()) {
+        (true, true) => spinner.to_string(),
+        (true, false) => format!("{list} {spinner}"),
+        (false, true) => "-".to_string(),
+        (false, false) => list,
     }
 }
 
@@ -194,6 +225,9 @@ pub struct Discovery {
     active_interface: Option<NetworkInterface>,
     action_tx: Option<UnboundedSender<Action>>,
     scanned_ips: Vec<ScannedIp>,
+    /// Open ports per host IP (kept across discovery scans; refreshed
+    /// whenever the host is port-scanned again).
+    host_ports: HashMap<String, HostPorts>,
     /// Probe progress `(done, total)` of the running scan.
     progress: (u64, u64),
     /// Generation of the current scan; [`Action::Discovery`] updates
@@ -237,6 +271,7 @@ impl Discovery {
             task: None,
             action_tx: None,
             scanned_ips: Vec::new(),
+            host_ports: HashMap::new(),
             progress: (0, 0),
             scan_id: 0,
             input: Input::default().with_value(String::from(DEFAULT_IP)),
@@ -409,7 +444,7 @@ impl Discovery {
     }
 
     fn make_table(&self) -> Table<'_> {
-        let header = Row::new(vec!["ip", "mac", "hostname", "vendor"])
+        let header = Row::new(vec!["ip", "mac", "hostname", "ports", "vendor"])
             .style(Style::default().fg(Color::Yellow))
             .top_margin(1)
             .bottom_margin(1);
@@ -421,6 +456,13 @@ impl Discovery {
                 )),
                 Cell::from(sip.mac.as_str().green()),
                 Cell::from(sip.hostname.as_str()),
+                Cell::from(
+                    ports_cell(
+                        self.host_ports.get(&sip.ip),
+                        SPINNER_SYMBOLS[self.spinner_index],
+                    )
+                    .cyan(),
+                ),
                 Cell::from(sip.vendor.as_str().yellow()),
             ])
         });
@@ -460,6 +502,8 @@ impl Discovery {
                 Constraint::Length(16),
                 Constraint::Length(19),
                 Constraint::Fill(1),
+                // -- open ports; the ports tab has the full list and services
+                Constraint::Length(24),
                 Constraint::Fill(1),
             ],
         )
@@ -612,9 +656,26 @@ impl Component for Discovery {
 
     fn update(&mut self, action: Action) -> Result<Option<Action>> {
         match action {
-            Action::Tick if self.is_scanning => {
+            Action::Tick if self.is_scanning || self.host_ports.values().any(|h| h.scanning) => {
                 self.spinner_index = (self.spinner_index + 1) % SPINNER_SYMBOLS.len();
             }
+            // -- open ports found by the ports tab's scans
+            Action::PortScanStarted(ip) => {
+                self.host_ports.insert(
+                    ip,
+                    HostPorts {
+                        ports: Vec::new(),
+                        scanning: true,
+                    },
+                );
+            }
+            Action::PortScan(ip, port) => {
+                let entry = self.host_ports.entry(ip).or_default();
+                if !entry.ports.contains(&port) {
+                    entry.ports.push(port);
+                }
+            }
+            Action::PortScanDone(ip) => self.host_ports.entry(ip).or_default().scanning = false,
             // -- scan task updates (stale generations are dropped)
             Action::Discovery(scan_id, update) => return Ok(self.apply_update(scan_id, update)),
             Action::ScanCidr if !self.is_scanning && self.active_tab == TabsEnum::Discovery => {
@@ -960,5 +1021,26 @@ mod tests {
                 DiscoveryMethod::Auto
             ]
         );
+    }
+
+    #[test]
+    fn ports_column_follows_port_scans() {
+        let mut d = Discovery::new();
+        let ip = String::from("10.0.0.5");
+        assert_eq!(ports_cell(d.host_ports.get(&ip), "*"), "");
+
+        d.update(Action::PortScanStarted(ip.clone())).unwrap();
+        assert_eq!(ports_cell(d.host_ports.get(&ip), "*"), "*");
+        for port in [443, 22, 80, 22] {
+            d.update(Action::PortScan(ip.clone(), port)).unwrap();
+        }
+        assert_eq!(ports_cell(d.host_ports.get(&ip), "*"), "22,80,443 *");
+        d.update(Action::PortScanDone(ip.clone())).unwrap();
+        assert_eq!(ports_cell(d.host_ports.get(&ip), "*"), "22,80,443");
+
+        // -- a rescan replaces the old result
+        d.update(Action::PortScanStarted(ip.clone())).unwrap();
+        d.update(Action::PortScanDone(ip.clone())).unwrap();
+        assert_eq!(ports_cell(d.host_ports.get(&ip), "*"), "-");
     }
 }

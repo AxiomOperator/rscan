@@ -35,7 +35,7 @@
 
 ## TUI keys
 
-Besides the keys shown in each panel: on the Discovery tab, `s` scans and `m` cycles the discovery method (auto, ARP, ICMP, both); on the Ports tab, `t` toggles connect/SYN scanning and `a` toggles common/all ports.
+Besides the keys shown in each panel: on the Discovery tab, `s` scans and `m` cycles the discovery method (auto, ARP, ICMP, both) — every host found is port-scanned on the common ports (4 hosts at a time) and its open ports show in the `ports` column; on the Ports tab, `t` toggles connect/SYN scanning and `a` toggles common/all ports.
 
 ## Packet capture
 

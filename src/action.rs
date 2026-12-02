@@ -64,6 +64,8 @@ pub enum Action {
     PortScan(String, u16),
     /// Port scan of the host with this IP finished.
     PortScanDone(String),
+    /// A port scan of this host began (its earlier results are void).
+    PortScanStarted(String),
     Clear,
     Export,
     ExportData(ExportData),

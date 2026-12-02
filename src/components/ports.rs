@@ -4,6 +4,8 @@ use ratatui::style::Stylize;
 
 use ratatui::{prelude::*, widgets::*};
 use std::net::IpAddr;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::Component;
@@ -21,6 +23,9 @@ use crate::{
     tui::Frame,
 };
 const SPINNER_SYMBOLS: [&str; 6] = ["⠷", "⠯", "⠟", "⠻", "⠽", "⠾"];
+/// Hosts port-scanned at once when discovery triggers the scans (each scan
+/// runs up to `POOL_SIZE` connections, so this bounds open sockets too).
+const AUTO_SCAN_HOSTS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScannedIpPorts {
@@ -93,6 +98,8 @@ pub struct Ports {
     /// Results of spawned scan tasks (see [`ScanMsg`]).
     msg_tx: UnboundedSender<ScanMsg>,
     msg_rx: UnboundedReceiver<ScanMsg>,
+    /// Limits concurrent scans started automatically for discovered hosts.
+    auto_scan_slots: Arc<Semaphore>,
 }
 
 impl Default for Ports {
@@ -119,6 +126,7 @@ impl Ports {
             all_ports: false,
             msg_tx,
             msg_rx,
+            auto_scan_slots: Arc::new(Semaphore::new(AUTO_SCAN_HOSTS)),
         }
     }
 
@@ -127,13 +135,13 @@ impl Ports {
     }
 
     /// Add a host found by discovery (upsert by IP; the hostname is
-    /// filled as discovery resolves it).
-    fn upsert_host(&mut self, host: &ScannedIp) {
+    /// filled as discovery resolves it). Returns true for a new host.
+    fn upsert_host(&mut self, host: &ScannedIp) -> bool {
         if let Some(entry) = self.ip_ports.iter_mut().find(|item| item.ip == host.ip) {
             if !host.hostname.is_empty() {
                 entry.hostname = host.hostname.clone();
             }
-            return;
+            return false;
         }
         self.ip_ports.push(ScannedIpPorts {
             ip: host.ip.clone(),
@@ -147,6 +155,7 @@ impl Ports {
         self.ip_ports
             .sort_by_key(|item| item.ip.parse::<IpAddr>().ok());
         self.set_scrollbar_height();
+        true
     }
 
     fn set_scrollbar_height(&mut self) {
@@ -159,7 +168,10 @@ impl Ports {
         self.scrollbar_state = self.scrollbar_state.position(index);
     }
 
-    fn scan_ports(&mut self, index: usize) {
+    /// Scan the host at `index`. `auto` scans (started by discovery) use
+    /// the common ports and wait for one of [`AUTO_SCAN_HOSTS`] slots;
+    /// manual scans start at once with the tab's settings.
+    fn scan_ports(&mut self, index: usize, auto: bool) {
         let Some(tx) = self.action_tx.clone() else {
             return;
         };
@@ -179,15 +191,24 @@ impl Ports {
         // -- results are keyed by IP, not list index: the list is re-sorted
         // whenever discovery adds hosts while the scan runs
         let ip_key = entry.ip.clone();
-        let ports = if self.all_ports {
+        let ports = if self.all_ports && !auto {
             all_ports()
         } else {
             COMMON_PORTS.to_vec()
         };
         let technique = self.technique;
         let msg_tx = self.msg_tx.clone();
+        let slots = auto.then(|| self.auto_scan_slots.clone());
 
         tokio::spawn(async move {
+            let _permit = match slots {
+                Some(slots) => match slots.acquire_owned().await {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return,
+                },
+                None => None,
+            };
+            let _ = tx.send(Action::PortScanStarted(ip_key.clone()));
             let (open_ports, note) = run_port_scan(ip, &ports, technique).await;
             if let Some(note) = note {
                 let _ = msg_tx.send(ScanMsg::Note(ip_key.clone(), note));
@@ -206,7 +227,7 @@ impl Ports {
 
     fn scan_selected(&mut self) {
         if let Some(index) = self.list_state.selected() {
-            self.scan_ports(index);
+            self.scan_ports(index, false);
         }
     }
 
@@ -466,8 +487,12 @@ impl Component for Ports {
         }
 
         // -- host found (or hostname resolved) by discovery
-        if let Action::DiscoveredHost(ref host) = action {
-            self.upsert_host(host);
+        // -- a new host is port-scanned right away (common ports)
+        if let Action::DiscoveredHost(ref host) = action
+            && self.upsert_host(host)
+            && let Some(index) = self.ip_ports.iter().position(|item| item.ip == host.ip)
+        {
+            self.scan_ports(index, true);
         }
 
         Ok(None)
