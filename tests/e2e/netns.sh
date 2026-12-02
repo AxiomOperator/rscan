@@ -15,9 +15,15 @@
 #   NAME.rc         exit code of the command (124 = killed by timeout)
 #   harness.log     setup trace and per-command diagnostics (neighbor tables)
 #
-# ARGS are split on whitespace (no quoting). Without NAME=ARGS pairs only the
-# lab is built and described. --shell (or E2E_SHELL=1) opens an interactive
-# shell inside the scanner namespace after the commands, for debugging.
+# ARGS are split on whitespace (no quoting). ARGS may start with directives:
+#   +sigint=SECS    send SIGINT (Ctrl-C) after SECS seconds instead of the
+#                   normal timeout; NAME.rc is the command's own exit code
+#   +linkdown=N     once stdout contains a `"type":"scan"` record (first
+#                   `watch` scan summary), take peer pN's switch port down;
+#                   it is brought back up after the command
+# Without NAME=ARGS pairs only the lab is built and described. --shell (or
+# E2E_SHELL=1) opens an interactive shell inside the scanner namespace after
+# the commands, for debugging.
 #
 # Topology (all namespaces live inside one private user/pid/mount namespace,
 # so nothing leaks and everything dies when the harness exits):
@@ -183,22 +189,63 @@ EOF
     in_ns "$sw" bridge link show
 
     # --- commands -----------------------------------------------------------
-    local spec name args rc
+    local spec name args rc sigint linkdown watcher word
+    local -a timeout_args
     for spec in "$@"; do
         name="${spec%%=*}"
         args="${spec#*=}"
         [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]] || die "bad command name in '$spec'"
+        # leading +directives (see the header) control how the command runs
+        sigint="" linkdown=""
+        while [[ "$args" == +* ]]; do
+            word="${args%% *}"
+            args="${args#"$word"}"
+            args="${args# }"
+            case "$word" in
+                +sigint=*) sigint="${word#+sigint=}" ;;
+                +linkdown=*) linkdown="${word#+linkdown=}" ;;
+                *) die "unknown directive '$word' in '$spec'" ;;
+            esac
+        done
+        [[ -z "$sigint" || "$sigint" =~ ^[0-9]+$ ]] || die "bad +sigint in '$spec'"
+        [[ -z "$linkdown" || "$linkdown" =~ ^(10|11|12)$ ]] || die "bad +linkdown in '$spec'"
         ip neigh flush all 2>/dev/null || true
         ip -6 neigh flush all 2>/dev/null || true
         log "running: netscanner $args"
+        if [[ -n "$sigint" ]]; then
+            # Ctrl-C after N seconds; the exit code is the command's own
+            timeout_args=(--preserve-status -s INT --kill-after=5 "$sigint")
+        else
+            timeout_args=(--kill-after=5 "${E2E_CMD_TIMEOUT:-180}")
+        fi
+        : > "$outdir/$name.json"
+        watcher=""
+        if [[ -n "$linkdown" ]]; then
+            # take the peer's switch port down once the first scan summary
+            # (a `"type":"scan"` NDJSON record) has been printed
+            (
+                for _ in $(seq 1200); do
+                    grep -q '"type":"scan"' "$outdir/$name.json" && break
+                    sleep 0.1
+                done
+                in_ns "$sw" ip link set "sw-p$linkdown" down
+                log "$name: link sw-p$linkdown down"
+            ) &
+            watcher=$!
+        fi
         rc=0
         # shellcheck disable=SC2086 # ARGS are intentionally word-split
-        timeout --kill-after=5 "${E2E_CMD_TIMEOUT:-180}" \
+        timeout "${timeout_args[@]}" \
             setpriv --reuid="$run_uid" --regid="$run_uid" --clear-groups --inh-caps=-all \
             env -i HOME=/mnt/home LANG=C.UTF-8 PATH=/usr/sbin:/usr/bin:/sbin:/bin \
             /mnt/netscanner $args >"$outdir/$name.json" 2>"$outdir/$name.stderr" || rc=$?
         echo "$rc" > "$outdir/$name.rc"
         log "$name: exit $rc"
+        if [[ -n "$watcher" ]]; then
+            kill "$watcher" 2>/dev/null || true
+            wait "$watcher" 2>/dev/null || true
+            in_ns "$sw" ip link set "sw-p$linkdown" up
+        fi
         ip neigh show
         ip -6 neigh show
     done

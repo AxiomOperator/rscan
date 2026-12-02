@@ -36,6 +36,42 @@ const COMMANDS: &[(&str, &str)] = &[
     ("scan_v6", "scan fd99::/120 --interface veth0 --json"),
     ("ports", "ports 10.99.0.10 --ports 22,8080,9 --json"),
     ("wifi", "wifi --json"),
+    (
+        "scan_ndjson",
+        "scan 10.99.0.0/24 --interface veth0 --format ndjson",
+    ),
+    (
+        "scan_csv",
+        "scan 10.99.0.0/24 --interface veth0 --format csv",
+    ),
+    (
+        "scan_multi",
+        "scan 10.99.0.0/25 10.99.0.128/25 --interface veth0 --json",
+    ),
+    (
+        "ports_services",
+        "ports 10.99.0.10 --ports 22,8080 --services --json",
+    ),
+    (
+        "ports_syn",
+        "ports 10.99.0.10 --ports 22,8080,9 --syn --json",
+    ),
+    (
+        "ports_multi",
+        "ports 10.99.0.10 10.99.0.12 --ports 22,8080 --format ndjson",
+    ),
+    // p12's switch port goes down after the first scan summary; with
+    // --missing 1 it is `left` at the next scan that misses it
+    (
+        "watch",
+        "+linkdown=12 watch 10.99.0.0/24 --interface veth0 --interval 2 --missing 1 \
+         --count 4 -T 1 --format ndjson",
+    ),
+    // Ctrl-C after 7 s must end the run cleanly (exit 0, complete lines)
+    (
+        "watch_sigint",
+        "+sigint=7 watch 10.99.0.0/24 --interface veth0 --interval 2 --format ndjson",
+    ),
 ];
 
 struct Lab {
@@ -135,6 +171,26 @@ impl Lab {
             self.fail(name, "expected a successful JSON envelope");
         }
         v
+    }
+
+    /// Parse a command's NDJSON stdout (every line must be a JSON object
+    /// with a `type`).
+    fn ndjson(&self, name: &str) -> Vec<Value> {
+        let out = self.output(name);
+        out.stdout
+            .lines()
+            .enumerate()
+            .map(|(i, line)| match serde_json::from_str::<Value>(line) {
+                Ok(v) if v["type"].is_string() => v,
+                Ok(_) => self.fail(name, &format!("line {} has no `type`: {line}", i + 1)),
+                Err(e) => self.fail(name, &format!("line {} is not JSON ({e}): {line}", i + 1)),
+            })
+            .collect()
+    }
+
+    /// NDJSON records of one `type`.
+    fn records<'a>(records: &'a [Value], kind: &str) -> Vec<&'a Value> {
+        records.iter().filter(|r| r["type"] == kind).collect()
     }
 
     /// Peer MACs from lab.json, keyed by IPv4 and IPv6 address.
@@ -297,5 +353,268 @@ fn wifi_without_wireless_fails_cleanly() {
     }
     if out.stderr.contains("panicked") {
         lab.fail("wifi", "panicked");
+    }
+}
+
+#[test]
+fn scan_ndjson_streams_hosts_then_done() {
+    if !enabled("scan_ndjson_streams_hosts_then_done") {
+        return;
+    }
+    let lab = lab();
+    let name = "scan_ndjson";
+    let out = lab.output(name);
+    let records = lab.ndjson(name);
+    if out.rc != 0 || records.is_empty() {
+        lab.fail(name, "expected exit 0 with NDJSON records");
+    }
+    let (last, hosts) = records.split_last().unwrap();
+    if last["type"] != "done" || last["command"] != "scan" || last["schema_version"] != 1 {
+        lab.fail(name, "last record is not a scan `done` record");
+    }
+    if hosts.is_empty() || hosts.iter().any(|r| r["type"] != "host") {
+        lab.fail(name, "expected only `host` records before `done`");
+    }
+    // upsert by ip: the final state per host
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for h in hosts {
+        let ip = h["ip"].as_str().unwrap_or_default().to_string();
+        let mac = h["mac"].as_str().unwrap_or_default().to_lowercase();
+        let slot = found.entry(ip).or_default();
+        if !mac.is_empty() {
+            *slot = mac;
+        }
+    }
+    if last["count"].as_u64() != Some(found.len() as u64) {
+        lab.fail(
+            name,
+            &format!("done.count != {} distinct hosts", found.len()),
+        );
+    }
+    let macs = lab.peer_macs();
+    for ip in ["10.99.0.10", "10.99.0.11", "10.99.0.12"] {
+        if found.get(ip) != Some(&macs[ip]) {
+            lab.fail(name, &format!("{ip} missing or wrong MAC; found {found:?}"));
+        }
+    }
+}
+
+#[test]
+fn scan_csv_has_header_and_rows() {
+    if !enabled("scan_csv_has_header_and_rows") {
+        return;
+    }
+    let lab = lab();
+    let name = "scan_csv";
+    let out = lab.output(name);
+    if out.rc != 0 {
+        lab.fail(name, "expected exit 0");
+    }
+    let mut reader = csv::Reader::from_reader(out.stdout.as_bytes());
+    let header: Vec<String> = reader
+        .headers()
+        .unwrap_or_else(|e| lab.fail(name, &format!("bad CSV header: {e}")))
+        .iter()
+        .map(str::to_string)
+        .collect();
+    if header != ["ip", "mac", "hostname", "vendor"] {
+        lab.fail(name, &format!("unexpected header {header:?}"));
+    }
+    let rows: BTreeMap<String, String> = reader
+        .records()
+        .map(|r| r.unwrap_or_else(|e| lab.fail(name, &format!("bad CSV row: {e}"))))
+        .map(|r| (r[0].to_string(), r[1].to_lowercase()))
+        .collect();
+    let macs = lab.peer_macs();
+    for ip in ["10.99.0.10", "10.99.0.11", "10.99.0.12"] {
+        if rows.get(ip) != Some(&macs[ip]) {
+            lab.fail(name, &format!("{ip} missing or wrong MAC; rows {rows:?}"));
+        }
+    }
+}
+
+#[test]
+fn scan_multiple_targets_merges_hosts() {
+    if !enabled("scan_multiple_targets_merges_hosts") {
+        return;
+    }
+    let lab = lab();
+    let name = "scan_multi";
+    lab.assert_hosts_found(name, &["10.99.0.10", "10.99.0.11", "10.99.0.12"]);
+    let v = lab.envelope(name, "scan");
+    let ips: Vec<std::net::Ipv4Addr> = v["data"]
+        .as_array()
+        .unwrap_or_else(|| lab.fail(name, "data is not an array"))
+        .iter()
+        .filter_map(|h| h["ip"].as_str()?.parse().ok())
+        .collect();
+    let mut sorted = ips.clone();
+    sorted.sort();
+    sorted.dedup();
+    if ips != sorted {
+        lab.fail(name, &format!("hosts not sorted/unique: {ips:?}"));
+    }
+}
+
+#[test]
+fn ports_detects_services() {
+    if !enabled("ports_detects_services") {
+        return;
+    }
+    let lab = lab();
+    let name = "ports_services";
+    let v = lab.envelope(name, "ports");
+    let services = v["data"]["services"]
+        .as_array()
+        .unwrap_or_else(|| lab.fail(name, "data.services is not an array"));
+    let svc = |port: u64| {
+        services
+            .iter()
+            .find(|s| s["port"] == port)
+            .unwrap_or_else(|| lab.fail(name, &format!("no service entry for {port}")))
+    };
+    if svc(22)["banner"] != "SSH-2.0-TestServer" {
+        lab.fail(name, "port 22 banner is not SSH-2.0-TestServer");
+    }
+    if svc(8080)["http_server"] != "e2e-test" {
+        lab.fail(name, "port 8080 http_server is not e2e-test");
+    }
+    if v["data"]["technique"] != "connect" {
+        lab.fail(name, "technique is not connect");
+    }
+}
+
+#[test]
+fn ports_syn_scan_with_capabilities() {
+    if !enabled("ports_syn_scan_with_capabilities") {
+        return;
+    }
+    let lab = lab();
+    let name = "ports_syn";
+    let v = lab.envelope(name, "ports");
+    if v["data"]["technique"] != "syn" {
+        lab.fail(name, "technique is not syn (fell back to connect?)");
+    }
+    let open: Vec<u64> = v["data"]["ports"]
+        .as_array()
+        .unwrap_or_else(|| lab.fail(name, "data.ports is not an array"))
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    if open != [22, 8080] {
+        lab.fail(
+            name,
+            &format!("expected open ports [22, 8080], got {open:?}"),
+        );
+    }
+}
+
+#[test]
+fn ports_multiple_targets_ndjson() {
+    if !enabled("ports_multiple_targets_ndjson") {
+        return;
+    }
+    let lab = lab();
+    let name = "ports_multi";
+    let records = lab.ndjson(name);
+    if lab.output(name).rc != 0 {
+        lab.fail(name, "expected exit 0");
+    }
+    let ports = Lab::records(&records, "port");
+    for port in [22, 8080] {
+        if !ports
+            .iter()
+            .any(|r| r["ip"] == "10.99.0.10" && r["port"] == port)
+        {
+            lab.fail(name, &format!("no `port` record for 10.99.0.10:{port}"));
+        }
+    }
+    let ips: Vec<&str> = Lab::records(&records, "ports")
+        .into_iter()
+        .filter_map(|r| r["ip"].as_str())
+        .collect();
+    if ips != ["10.99.0.10", "10.99.0.12"] {
+        lab.fail(
+            name,
+            &format!("expected one `ports` record per target, got {ips:?}"),
+        );
+    }
+    let last = records.last().unwrap();
+    if last["type"] != "done" || last["count"] != 2 {
+        lab.fail(name, "last record is not `done` with count 2");
+    }
+}
+
+/// IPs of the records of one `type` (`joined`, `left`).
+fn event_ips<'a>(records: &'a [Value], kind: &str) -> Vec<&'a str> {
+    Lab::records(records, kind)
+        .into_iter()
+        .filter_map(|r| r["ip"].as_str())
+        .collect()
+}
+
+#[test]
+fn watch_reports_joined_and_left() {
+    if !enabled("watch_reports_joined_and_left") {
+        return;
+    }
+    let lab = lab();
+    let name = "watch";
+    let records = lab.ndjson(name);
+    if lab.output(name).rc != 0 {
+        lab.fail(name, "expected exit 0 after --count 4");
+    }
+    let joined = event_ips(&records, "joined");
+    for ip in ["10.99.0.10", "10.99.0.11", "10.99.0.12"] {
+        if !joined.contains(&ip) {
+            lab.fail(name, &format!("no `joined` record for {ip}"));
+        }
+    }
+    if !event_ips(&records, "left").contains(&"10.99.0.12") {
+        lab.fail(
+            name,
+            "no `left` record for 10.99.0.12 after its link went down",
+        );
+    }
+    let scans = Lab::records(&records, "scan");
+    if scans.len() != 4 || scans[0]["joined"].as_u64() < Some(3) {
+        lab.fail(
+            name,
+            "expected 4 `scan` records, the first with >= 3 joined",
+        );
+    }
+    let last = records.last().unwrap();
+    if last["type"] != "done" || last["count"] != 4 {
+        lab.fail(name, "last record is not `done` with count 4");
+    }
+}
+
+#[test]
+fn watch_stops_cleanly_on_ctrl_c() {
+    if !enabled("watch_stops_cleanly_on_ctrl_c") {
+        return;
+    }
+    let lab = lab();
+    let name = "watch_sigint";
+    let out = lab.output(name);
+    // ndjson() also fails on a cut-off (unparsable) line
+    let records = lab.ndjson(name);
+    if out.rc != 0 {
+        lab.fail(name, "expected exit 0 after SIGINT");
+    }
+    if !out.stdout.ends_with('\n') {
+        lab.fail(name, "output does not end with a complete line");
+    }
+    let joined = event_ips(&records, "joined");
+    for ip in ["10.99.0.10", "10.99.0.11", "10.99.0.12"] {
+        if !joined.contains(&ip) {
+            lab.fail(name, &format!("no `joined` record for {ip}"));
+        }
+    }
+    if Lab::records(&records, "scan").is_empty() {
+        lab.fail(name, "no `scan` record");
+    }
+    if records.last().map(|r| r["type"].as_str()) != Some(Some("done")) {
+        lab.fail(name, "last record is not `done`");
     }
 }

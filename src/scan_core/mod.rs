@@ -22,6 +22,8 @@ pub mod ping6;
 pub mod ports;
 pub mod services;
 pub mod syn;
+/// Watch mode host table and scan-to-scan diff (`netscanner watch`).
+pub mod watch;
 pub mod wifi;
 
 use serde::Serialize;

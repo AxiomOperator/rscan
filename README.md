@@ -33,6 +33,10 @@
 - [x] export scanned ips, ports, packets into csv
 - [x] traffic counting + DNS records
 
+## TUI keys
+
+Besides the keys shown in each panel: on the Discovery tab, `s` scans and `m` cycles the discovery method (auto, ARP, ICMP, both); on the Ports tab, `t` toggles connect/SYN scanning and `a` toggles common/all ports.
+
 ## Packet capture
 
 On the Packets tab:
@@ -61,16 +65,30 @@ Operators: `not`/`!`, `and`/`&&`, `or`/`||` (precedence in that order) and paren
 Besides the interactive TUI, `netscanner` has one-shot CLI subcommands that print results to stdout — usable in scripts and easy to consume for LLM agents (add `--json` for stable, schema-versioned machine output).
 
 ```
-netscanner                          # no subcommand: start the interactive TUI
-netscanner interfaces [--json]      # list network interfaces
-netscanner scan 192.168.1.0/24      # host discovery: ping + ARP + DNS + vendor
-netscanner scan 192.168.1.1 --json  # single IP, machine-readable output
-netscanner wifi [--json]            # one-shot WiFi scan
-netscanner ports 192.168.1.1        # TCP connect-scan (common ports)
-netscanner ports 192.168.1.1 --ports 22,80,443,8000-8100
+netscanner                                     # no subcommand: start the interactive TUI
+netscanner interfaces [--json]                 # list network interfaces
+netscanner scan 192.168.1.0/24                 # host discovery: ARP sweep + ping + DNS/mDNS + vendor
+netscanner scan 10.0.0.0/24 10.0.1.0/24 --json # several targets, one merged host list
+netscanner scan 192.168.1.0/24 --format ndjson # stream hosts as they are found
+netscanner wifi [--json]                       # one-shot WiFi scan
+netscanner ports 192.168.1.1                   # TCP connect-scan (common ports)
+netscanner ports 192.168.1.1 --ports all --syn --services   # SYN scan of every port + banners
+netscanner watch 192.168.1.0/24 --interval 30  # report devices joining/leaving the network
 ```
 
-Useful flags: `--interface <name>` (scan on a specific interface), `--timeout <seconds>`, `--json`.
+**Output (every subcommand):** `--format table|json|ndjson|csv` (`--json` = `--format json`), `-o/--output FILE` (written as the invoking user; symlinks refused).
+
+**`scan TARGET...`** — `-i/--interface`, `-T/--timeout SECS` (per ping), `--method auto|arp|icmp|both` (default `auto`: ARP sweep + ICMP on local subnets, ICMP elsewhere — ARP finds hosts that ignore ping), `--concurrency N` (pings in flight, default 256), `--arp-rate PPS` (default 1000). In table mode a progress line is shown on stderr.
+
+**`ports TARGET...`** — `-p/--ports SPEC|all` (e.g. `22,80,8000-8100`; default: common ports), `--syn` (half-open SYN scan, IPv4; needs root or `CAP_NET_RAW`, otherwise falls back to a connect scan with a warning), `--services` (service names, banners, HTTP `Server:` header, TLS certificate CN/SAN), `--concurrency N` (default 64), `--timeout SECS`.
+
+**`watch TARGET...`** — rescans every `--interval SECS` (default 60) and reports `joined`, `left` (after `--missing N` scans without the host, default 2) and `changed` (MAC/hostname) events; `--count N` stops after N scans, `--state FILE` keeps first/last-seen times across runs. Accepts the `scan` discovery flags and `--format table|ndjson`. Stops cleanly on Ctrl-C.
+
+**JSON** (`schema_version` 1): a single target keeps the shape shown below; several `scan` targets give one de-duplicated host array, several `ports` targets make `data` an array of port results. Port results carry `technique` (`connect`/`syn`) and, with `--services`, a `services` array.
+
+**NDJSON**: one object per line with a `type`: `host` (scan; repeated for the same `ip` as fields fill in — upsert by `ip`), `port` / `service` / `ports` (ports), `network` (wifi), `interface` (interfaces), `joined` / `left` / `changed` / `scan` / `error` (watch), and finally `done` (`duration_ms`, `count`) or `error`.
+
+**CSV**: header row plus rows; cells starting with `=`, `+`, `-` or `@` are prefixed with `'` (no formula injection).
 
 Sample JSON output:
 
