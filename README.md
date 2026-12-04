@@ -43,6 +43,7 @@ On the Discovery tab:
 |---|---|
 | `/` | filter hosts as you type: matches IP, MAC, hostname, vendor or an open port (`/nas`, `/8080`); Enter keeps the filter, Esc drops it |
 | `o` | sort by ip → hostname → vendor → most open ports |
+| `x` | show/hide the gaps: on IPv4 ranges up to 4096 addresses every address is listed from the start of the scan — `…` while it is probed, `no reply` once its ping timed out without an ARP answer (a late reply turns it into a host). The title counts them (`○ 250 no reply`) |
 | Enter | details of the selected host: addresses, vendor, open ports with service and banner; ↑/↓ moves to the next host, Esc closes |
 | Esc | close the details, then clear the filter |
 

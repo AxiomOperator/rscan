@@ -72,6 +72,9 @@ pub async fn resolve_hostname(ip: IpAddr) -> Option<String> {
 pub enum PingEvent {
     /// The host answered the ICMP ping.
     Alive(IpAddr),
+    /// The ping for this IP timed out or failed (IPv4 sweep only; sent
+    /// just before its `Done`).
+    NoReply(IpAddr),
     /// The ping for one IP finished (alive or not). Exactly one per IP.
     Done,
 }
@@ -163,6 +166,8 @@ where
                 {
                     on_event(PingEvent::Alive(IpAddr::V4(packet.get_real_dest())));
                     alive_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    on_event(PingEvent::NoReply(IpAddr::V4(ip)));
                 }
                 on_event(PingEvent::Done);
             }
@@ -621,6 +626,12 @@ pub enum DiscoveryEvent {
     /// mDNS, bounded reverse-DNS wait) is running. Emitted exactly once on
     /// success. Host events may still follow.
     Settling,
+    /// IPv4: this address did not answer its ping and has not answered ARP
+    /// so far — a gap in the range. A later [`DiscoveryEvent::Host`] for
+    /// the same address (a late ARP reply) supersedes it. Addresses only
+    /// probed by ARP get no such event: whatever has not replied by
+    /// [`DiscoveryEvent::Settling`] is silent.
+    NoReply(IpAddr),
 }
 
 /// Callback receiving [`DiscoveryEvent`]s.
@@ -736,6 +747,10 @@ where
     }
 
     /// Keys of the hosts matching `pred`.
+    fn contains(&self, ip: &K) -> bool {
+        lock(&self.hosts).contains_key(ip)
+    }
+
     fn keys_where(&self, pred: impl Fn(&HostEntry) -> bool) -> Vec<K> {
         lock(&self.hosts)
             .iter()
@@ -1171,7 +1186,11 @@ async fn scan_v4(
                 PingEvent::Alive(IpAddr::V4(ip)) => {
                     icmp_ctx.observe(ip, None);
                 }
-                PingEvent::Alive(IpAddr::V6(_)) => {}
+                // -- a gap, unless ARP already found the host
+                PingEvent::NoReply(IpAddr::V4(ip)) if !icmp_ctx.table.contains(&ip) => {
+                    (icmp_ctx.table.emit)(DiscoveryEvent::NoReply(IpAddr::V4(ip)));
+                }
+                PingEvent::Alive(IpAddr::V6(_)) | PingEvent::NoReply(_) => {}
                 PingEvent::Done => icmp_progress.tick(),
             },
         )
@@ -1420,7 +1439,7 @@ async fn scan_v6(
                         });
                     }
                 }
-                PingEvent::Alive(IpAddr::V4(_)) => {}
+                PingEvent::Alive(IpAddr::V4(_)) | PingEvent::NoReply(_) => {}
                 PingEvent::Done => progress.tick(),
             },
             default_raw_ping(),

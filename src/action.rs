@@ -46,6 +46,8 @@ pub enum Action {
     Select,
     /// Close a detail view.
     Back,
+    /// Show/hide the addresses that did not answer (Discovery).
+    ToggleGaps,
     Left,
     Right,
     Tab,
@@ -137,6 +139,7 @@ impl<'de> Deserialize<'de> for Action {
                     "Sort" => Ok(Action::Sort),
                     "Select" => Ok(Action::Select),
                     "Back" => Ok(Action::Back),
+                    "Gaps" => Ok(Action::ToggleGaps),
                     "Left" => Ok(Action::Left),
                     "Right" => Ok(Action::Right),
                     "Tab" => Ok(Action::Tab),

@@ -5,8 +5,9 @@ use pnet::datalink::NetworkInterface;
 
 use ratatui::layout::Position;
 use ratatui::{prelude::*, widgets::*};
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
@@ -101,6 +102,9 @@ pub enum DiscoveryUpdate {
     Progress { done: u64, total: u64 },
     /// Probing finished; late replies and name lookups are settling.
     Settling,
+    /// IPv4 address that did not answer (so far); see
+    /// [`DiscoveryEvent::NoReply`].
+    NoReply(IpAddr),
     /// The scan ended, with an inline error message when it failed.
     Finished(Option<String>),
 }
@@ -111,6 +115,7 @@ impl From<DiscoveryEvent> for DiscoveryUpdate {
             DiscoveryEvent::Host(entry) => Self::Host(entry.into()),
             DiscoveryEvent::Progress { done, total } => Self::Progress { done, total },
             DiscoveryEvent::Settling => Self::Settling,
+            DiscoveryEvent::NoReply(ip) => Self::NoReply(ip),
         }
     }
 }
@@ -234,6 +239,45 @@ impl SortKey {
     }
 }
 
+/// Largest IPv4 range whose silent addresses are listed as gap rows.
+const MAX_GAP_ROWS: usize = 4096;
+
+/// State of a row in the discovery table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowState {
+    /// The host answered.
+    Alive,
+    /// No answer yet; the scan is still probing it.
+    Probing,
+    /// No answer to ping or ARP: a gap in the range.
+    NoReply,
+}
+
+/// One row of the discovery table: a found host, or an address of the
+/// scanned range without one (`host` then carries just the IP).
+#[derive(Clone, Debug)]
+struct ListedRow<'a> {
+    host: Cow<'a, ScannedIp>,
+    state: RowState,
+}
+
+/// Addresses of an IPv4 range listed as rows when it is small enough
+/// (network and broadcast addresses left out below /31).
+fn gap_addresses(cidr: IpCidr) -> Vec<Ipv4Addr> {
+    let IpCidr::V4(v4) = cidr else {
+        return Vec::new();
+    };
+    if cidr_size_hint(cidr).is_none_or(|n| n > MAX_GAP_ROWS as u64) {
+        return Vec::new();
+    }
+    let all: Vec<Ipv4Addr> = v4.iter().map(|c| c.address()).collect();
+    if v4.network_length() < 31 && all.len() > 2 {
+        all[1..all.len() - 1].to_vec()
+    } else {
+        all
+    }
+}
+
 /// What the discovery tab's text input edits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum InputTarget {
@@ -302,6 +346,16 @@ pub struct Discovery {
     sort: SortKey,
     /// Details panel of the selected host is open (Enter / Esc).
     details_open: bool,
+    /// Addresses of the scanned IPv4 range (empty for IPv6 or ranges over
+    /// [`MAX_GAP_ROWS`]); those without a host are listed as gaps.
+    gap_range: Vec<Ipv4Addr>,
+    /// Addresses that did not answer their probes (see
+    /// [`DiscoveryUpdate::NoReply`]).
+    no_reply: HashSet<IpAddr>,
+    /// Probing is over: every address without a host is silent.
+    probing_done: bool,
+    /// List the silent addresses of the range (`x` toggles).
+    show_gaps: bool,
     /// Probe progress `(done, total)` of the running scan.
     progress: (u64, u64),
     /// Generation of the current scan; [`Action::Discovery`] updates
@@ -351,6 +405,10 @@ impl Discovery {
             input_target: InputTarget::default(),
             sort: SortKey::default(),
             details_open: false,
+            gap_range: Vec::new(),
+            no_reply: HashSet::new(),
+            probing_done: false,
+            show_gaps: true,
             progress: (0, 0),
             scan_id: 0,
             input: Input::default().with_value(String::from(DEFAULT_IP)),
@@ -397,6 +455,9 @@ impl Discovery {
 
     fn reset_scan(&mut self) {
         self.scanned_ips.clear();
+        self.gap_range.clear();
+        self.no_reply.clear();
+        self.probing_done = false;
         self.progress = (0, 0);
         self.set_scrollbar_height();
     }
@@ -463,6 +524,10 @@ impl Discovery {
 
         self.is_scanning = true;
         self.progress = (0, cidr_size_hint(cidr).unwrap_or(0));
+        // -- the whole range is listed from the start; rows turn alive or
+        // -- silent as the probes finish
+        self.gap_range = gap_addresses(cidr);
+        self.refresh_selection(None);
         let scan_id = self.scan_id;
         self.task = Some(tokio::spawn(async move {
             let event_tx = tx.clone();
@@ -490,14 +555,25 @@ impl Discovery {
                 return Some(Action::DiscoveredHost(row));
             }
             DiscoveryUpdate::Progress { done, total } => self.progress = (done, total),
-            DiscoveryUpdate::Settling => self.scan_status = Some(SETTLING_STATUS),
+            DiscoveryUpdate::Settling => {
+                self.scan_status = Some(SETTLING_STATUS);
+                self.probing_done = true;
+            }
+            DiscoveryUpdate::NoReply(ip) => {
+                self.no_reply.insert(ip);
+            }
             DiscoveryUpdate::Finished(error) => {
                 self.task = None;
                 self.is_scanning = false;
                 self.scan_status = None;
                 if error.is_some() {
+                    // -- a failed scan says nothing about the silent addresses
                     self.scan_error = error;
+                    self.gap_range.clear();
+                } else {
+                    self.probing_done = true;
                 }
+                self.set_scrollbar_height();
             }
         }
         None
@@ -550,47 +626,99 @@ impl Discovery {
 
     /// The hosts shown, in table order: filtered, then sorted by `sort`
     /// (ties and empty values ordered by IP, empty values last).
-    fn visible_rows(&self) -> Vec<&ScannedIp> {
+    /// State of a range address without a host.
+    fn gap_state(&self, ip: IpAddr) -> RowState {
+        if self.probing_done || self.no_reply.contains(&ip) {
+            RowState::NoReply
+        } else {
+            RowState::Probing
+        }
+    }
+
+    /// Rows that are not hosts: the range addresses nobody answered for.
+    fn gap_rows(&self) -> Vec<ListedRow<'_>> {
+        if !self.show_gaps || self.gap_range.is_empty() {
+            return Vec::new();
+        }
+        let alive: HashSet<&str> = self.scanned_ips.iter().map(|h| h.ip.as_str()).collect();
+        self.gap_range
+            .iter()
+            .map(|ip| ip.to_string())
+            .filter(|ip| !alive.contains(ip.as_str()))
+            .map(|ip| {
+                let state = self.gap_state(ip.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+                ListedRow {
+                    host: Cow::Owned(ScannedIp {
+                        ip,
+                        mac: String::new(),
+                        hostname: String::new(),
+                        vendor: String::new(),
+                    }),
+                    state,
+                }
+            })
+            .collect()
+    }
+
+    /// The rows shown, in table order: hosts plus (with `show_gaps`) the
+    /// silent addresses of the range, filtered, then sorted by `sort`.
+    /// In IP order gaps sit between the hosts; other orders put them last.
+    fn visible_rows(&self) -> Vec<ListedRow<'_>> {
         let needle = self.filter_input.value().trim().to_lowercase();
-        let mut rows: Vec<&ScannedIp> = self
+        let mut rows: Vec<ListedRow<'_>> = self
             .scanned_ips
             .iter()
-            .filter(|h| self.matches_filter(h, &needle))
+            .map(|h| ListedRow {
+                host: Cow::Borrowed(h),
+                state: RowState::Alive,
+            })
+            .chain(self.gap_rows())
+            .filter(|r| self.matches_filter(&r.host, &needle))
             .collect();
-        // -- scanned_ips is kept in IP order; the sorts are stable
+        rows.sort_by_key(|r| r.host.ip.parse::<IpAddr>().ok());
+        // -- the sorts below are stable: ties stay in IP order
+        let gap = |r: &ListedRow| r.state != RowState::Alive;
         match self.sort {
             SortKey::Ip => {}
-            SortKey::Hostname => {
-                rows.sort_by_key(|h| (h.hostname.is_empty(), h.hostname.to_lowercase()));
-            }
-            SortKey::Vendor => {
-                rows.sort_by_key(|h| (h.vendor.is_empty(), h.vendor.to_lowercase()));
-            }
+            SortKey::Hostname => rows.sort_by_key(|r| {
+                (
+                    gap(r),
+                    r.host.hostname.is_empty(),
+                    r.host.hostname.to_lowercase(),
+                )
+            }),
+            SortKey::Vendor => rows.sort_by_key(|r| {
+                (
+                    gap(r),
+                    r.host.vendor.is_empty(),
+                    r.host.vendor.to_lowercase(),
+                )
+            }),
             SortKey::Ports => {
-                rows.sort_by_key(|h| std::cmp::Reverse(self.open_ports(&h.ip)));
+                rows.sort_by_key(|r| (gap(r), std::cmp::Reverse(self.open_ports(&r.host.ip))));
             }
         }
         rows
     }
 
     /// The host under the selection, if any.
-    fn selected_host(&self) -> Option<&ScannedIp> {
+    fn selected_host(&self) -> Option<ListedRow<'_>> {
         let index = self.table_state.selected()?;
-        self.visible_rows().get(index).copied()
+        self.visible_rows().into_iter().nth(index)
     }
 
     /// Re-select after the shown rows changed (filter edited, sort
     /// changed): the host with IP `keep` when still shown, else the top.
     fn refresh_selection(&mut self, keep: Option<String>) {
         let index = keep
-            .and_then(|ip| self.visible_rows().iter().position(|h| h.ip == ip))
+            .and_then(|ip| self.visible_rows().iter().position(|r| r.host.ip == ip))
             .unwrap_or(0);
         self.select_in_table(index);
         self.set_scrollbar_height();
     }
 
     fn selected_ip(&self) -> Option<String> {
-        self.selected_host().map(|h| h.ip.clone())
+        self.selected_host().map(|r| r.host.ip.clone())
     }
 
     fn select_in_table(&mut self, index: usize) {
@@ -618,39 +746,72 @@ impl Discovery {
         .top_margin(1)
         .bottom_margin(1);
         let visible = self.visible_rows();
-        let shown = visible.len();
-        let rows = visible.into_iter().map(|sip| {
-            Row::new(vec![
-                Cell::from(Span::styled(
-                    format!("{:<2}", sip.ip),
-                    Style::default().fg(Color::Blue),
-                )),
-                Cell::from(sip.mac.as_str().green()),
-                Cell::from(sip.hostname.as_str()),
-                Cell::from(
-                    ports_cell(
-                        self.host_ports.get(&sip.ip),
-                        SPINNER_SYMBOLS[self.spinner_index],
-                    )
-                    .cyan(),
-                ),
-                Cell::from(sip.vendor.as_str().yellow()),
-            ])
-        });
+        let alive_shown = visible
+            .iter()
+            .filter(|r| r.state == RowState::Alive)
+            .count();
+        let silent = if self.show_gaps {
+            self.gap_rows()
+                .iter()
+                .filter(|r| r.state == RowState::NoReply)
+                .count()
+        } else {
+            0
+        };
+        let dim = Style::default().fg(Color::DarkGray);
+        let rows: Vec<Row> = visible
+            .into_iter()
+            .map(|row| {
+                let sip = row.host;
+                match row.state {
+                    RowState::Alive => Row::new(vec![
+                        Cell::from(Span::styled(
+                            format!("{:<2}", sip.ip),
+                            Style::default().fg(Color::Blue),
+                        )),
+                        Cell::from(sip.mac.clone().green()),
+                        Cell::from(sip.hostname.clone()),
+                        Cell::from(
+                            ports_cell(
+                                self.host_ports.get(&sip.ip),
+                                SPINNER_SYMBOLS[self.spinner_index],
+                            )
+                            .cyan(),
+                        ),
+                        Cell::from(sip.vendor.clone().yellow()),
+                    ]),
+                    state => Row::new(vec![
+                        Cell::from(Span::styled(sip.ip.clone(), dim)),
+                        Cell::from(Span::styled(
+                            if state == RowState::NoReply {
+                                "no reply"
+                            } else {
+                                "…"
+                            },
+                            dim.add_modifier(Modifier::ITALIC),
+                        )),
+                    ]),
+                }
+            })
+            .collect();
 
         let mut scan_title = vec![
             Span::styled("|", Style::default().fg(Color::Yellow)),
             "◉ ".green(),
             Span::styled(
-                if shown == self.scanned_ips.len() {
-                    format!("{shown}")
+                if alive_shown == self.scanned_ips.len() {
+                    format!("{alive_shown}")
                 } else {
-                    format!("{shown}/{}", self.scanned_ips.len())
+                    format!("{alive_shown}/{}", self.scanned_ips.len())
                 },
                 Style::default().fg(Color::Red),
             ),
             Span::styled("|", Style::default().fg(Color::Yellow)),
         ];
+        if silent > 0 {
+            scan_title.push(Span::styled(format!("○ {silent} no reply"), dim));
+            scan_title.push(Span::styled("|", Style::default().fg(Color::Yellow)));
+        }
         if self.is_scanning {
             scan_title.push(" ⣿(".yellow());
             if let Some(status) = self.scan_status {
@@ -702,6 +863,11 @@ impl Discovery {
                         yellow(format!("ethod: {}|", self.method)),
                         key("o"),
                         yellow(format!(" sort: {}|", self.sort.name())),
+                        key("x"),
+                        yellow(format!(
+                            " gaps: {}|",
+                            if self.show_gaps { "on" } else { "off" }
+                        )),
                     ])
                     .left_aligned(),
                 )
@@ -743,7 +909,8 @@ impl Discovery {
 
     /// Details panel of the selected host: addresses, vendor, and the open
     /// ports with what runs on them.
-    fn make_details(&self, host: &ScannedIp) -> Paragraph<'_> {
+    fn make_details(&self, row: &ListedRow) -> Paragraph<'_> {
+        let host: &ScannedIp = &row.host;
         let label =
             |t: &'static str| Span::styled(format!("{t:<10}"), Style::default().fg(Color::Yellow));
         let value = |t: &str| {
@@ -760,38 +927,50 @@ impl Discovery {
             Line::from(vec![label("vendor"), value(&host.vendor).yellow()]),
             Line::from(""),
         ];
-        let scan = self.host_ports.get(&host.ip);
-        let services = self.host_services.get(&host.ip);
-        let mut ports = scan.map(|h| h.ports.clone()).unwrap_or_default();
-        ports.sort_unstable();
-        let status = match scan {
-            None => "waiting for port scan".to_string(),
-            Some(h) if h.scanning => format!(
-                "scanning {}",
-                SPINNER_SYMBOLS[self.spinner_index % SPINNER_SYMBOLS.len()]
-            ),
-            Some(_) if ports.is_empty() => "no open ports (common ports scanned)".to_string(),
-            Some(_) => format!("{} open", ports.len()),
-        };
-        lines.push(Line::from(vec![label("ports"), status.cyan()]));
-        for port in ports {
-            let service = services.and_then(|s| s.iter().find(|s| s.port == port));
-            let mut spans = vec![
-                Span::raw("  "),
-                Span::styled(format!("{port:>5}/tcp  "), Style::default().fg(Color::Cyan)),
-            ];
-            let name = service
-                .and_then(|s| s.service.clone())
-                .or_else(|| crate::scan_core::services::service_name(port))
-                .unwrap_or_default();
-            spans.push(Span::styled(
-                format!("{name:<12}"),
-                Style::default().fg(Color::Green),
-            ));
-            if let Some(s) = service {
-                spans.push(Span::raw(s.summary()));
+        if row.state == RowState::Alive {
+            let scan = self.host_ports.get(&host.ip);
+            let services = self.host_services.get(&host.ip);
+            let mut ports = scan.map(|h| h.ports.clone()).unwrap_or_default();
+            ports.sort_unstable();
+            let status = match scan {
+                None => "waiting for port scan".to_string(),
+                Some(h) if h.scanning => format!(
+                    "scanning {}",
+                    SPINNER_SYMBOLS[self.spinner_index % SPINNER_SYMBOLS.len()]
+                ),
+                Some(_) if ports.is_empty() => "no open ports (common ports scanned)".to_string(),
+                Some(_) => format!("{} open", ports.len()),
+            };
+            lines.push(Line::from(vec![label("ports"), status.cyan()]));
+            for port in ports {
+                let service = services.and_then(|s| s.iter().find(|s| s.port == port));
+                let mut spans = vec![
+                    Span::raw("  "),
+                    Span::styled(format!("{port:>5}/tcp  "), Style::default().fg(Color::Cyan)),
+                ];
+                let name = service
+                    .and_then(|s| s.service.clone())
+                    .or_else(|| crate::scan_core::services::service_name(port))
+                    .unwrap_or_default();
+                spans.push(Span::styled(
+                    format!("{name:<12}"),
+                    Style::default().fg(Color::Green),
+                ));
+                if let Some(s) = service {
+                    spans.push(Span::raw(s.summary()));
+                }
+                lines.push(Line::from(spans));
             }
-            lines.push(Line::from(spans));
+        } else {
+            let status = if row.state == RowState::NoReply {
+                "no reply to ping or ARP"
+            } else {
+                "probing…"
+            };
+            lines.push(Line::from(vec![
+                label("status"),
+                Span::styled(status, Style::default().fg(Color::DarkGray)),
+            ]));
         }
 
         let key = |k: &'static str| {
@@ -1014,6 +1193,11 @@ impl Component for Discovery {
                     self.select_in_table(index);
                 }
             }
+            Action::ToggleGaps if self.active_tab == TabsEnum::Discovery => {
+                let keep = self.selected_ip();
+                self.show_gaps = !self.show_gaps;
+                self.refresh_selection(keep);
+            }
             Action::Sort if self.active_tab == TabsEnum::Discovery => {
                 let keep = self.selected_ip();
                 self.sort = self.sort.next();
@@ -1175,7 +1359,7 @@ impl Component for Discovery {
             if self.details_open
                 && let Some(host) = self.selected_host()
             {
-                let details = self.make_details(host);
+                let details = self.make_details(&host);
                 let width = table_rect.width.saturating_mul(2) / 3;
                 let height = table_rect.height.saturating_sub(4).min(24);
                 let rect = Rect::new(
@@ -1428,8 +1612,8 @@ mod tests {
         d.update(Action::PortScanDone(ip.to_string())).unwrap();
     }
 
-    fn shown(d: &Discovery) -> Vec<&str> {
-        d.visible_rows().iter().map(|h| h.ip.as_str()).collect()
+    fn shown(d: &Discovery) -> Vec<String> {
+        d.visible_rows().iter().map(|r| r.host.ip.clone()).collect()
     }
 
     fn lab() -> Discovery {
@@ -1458,7 +1642,7 @@ mod tests {
         let mut d = lab();
         let mut filter = |text: &str| {
             d.filter_input = Input::default().with_value(text.to_string());
-            shown(&d).into_iter().map(String::from).collect::<Vec<_>>()
+            shown(&d)
         };
         assert_eq!(filter("SYNO"), ["10.0.0.10"]);
         assert_eq!(filter("8080"), ["10.0.0.3"]);
@@ -1531,5 +1715,76 @@ mod tests {
         d.update(Action::ModeChange(Mode::Normal)).unwrap();
         d.update(Action::ModeChange(Mode::Input)).unwrap();
         assert_eq!(d.input_target, InputTarget::Cidr);
+    }
+
+    #[test]
+    fn gap_addresses_skip_network_and_broadcast_and_cap_the_range() {
+        let ips = gap_addresses("10.0.0.0/29".parse().unwrap());
+        assert_eq!(ips.first(), Some(&Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(ips.last(), Some(&Ipv4Addr::new(10, 0, 0, 6)));
+        assert_eq!(ips.len(), 6);
+        assert_eq!(gap_addresses("10.0.0.4/31".parse().unwrap()).len(), 2);
+        assert_eq!(gap_addresses("10.0.0.0/20".parse().unwrap()).len(), 4094);
+        assert!(gap_addresses("10.0.0.0/19".parse().unwrap()).is_empty());
+        assert!(gap_addresses("fd00::/120".parse().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn gaps_fill_in_as_the_scan_reports_them() {
+        let mut d = Discovery::new();
+        d.update(Action::TabChange(TabsEnum::Discovery)).unwrap();
+        // -- what scan() sets up for 10.0.0.0/29
+        d.gap_range = gap_addresses("10.0.0.0/29".parse().unwrap());
+        d.is_scanning = true;
+        let id = d.scan_id;
+        let states = |d: &Discovery| -> Vec<(String, RowState)> {
+            d.visible_rows()
+                .into_iter()
+                .map(|r| (r.host.ip.to_string(), r.state))
+                .collect()
+        };
+        // -- every address listed from the start, all probing
+        assert_eq!(states(&d).len(), 6);
+        assert!(states(&d).iter().all(|(_, s)| *s == RowState::Probing));
+
+        found(&mut d, "10.0.0.3", "nas", "", &[22]);
+        d.apply_update(id, DiscoveryUpdate::NoReply("10.0.0.2".parse().unwrap()));
+        let now = states(&d);
+        assert_eq!(now[1], ("10.0.0.2".into(), RowState::NoReply));
+        assert_eq!(now[2], ("10.0.0.3".into(), RowState::Alive));
+        assert_eq!(now[3].1, RowState::Probing);
+
+        // -- a late reply turns a gap into a host
+        found(&mut d, "10.0.0.2", "", "", &[]);
+        assert_eq!(states(&d)[1].1, RowState::Alive);
+
+        // -- end of probing: the rest is silent
+        d.apply_update(id, DiscoveryUpdate::Settling);
+        let done = states(&d);
+        assert_eq!(done.len(), 6);
+        assert_eq!(
+            done.iter().filter(|(_, s)| *s == RowState::NoReply).count(),
+            4
+        );
+
+        // -- other sorts put the gaps last; `x` hides them, keeping the selection
+        d.update(Action::Sort).unwrap();
+        assert_eq!(shown(&d)[..2], ["10.0.0.3", "10.0.0.2"]);
+        d.update(Action::Sort).unwrap();
+        d.update(Action::Sort).unwrap();
+        d.update(Action::Sort).unwrap();
+        d.select_in_table(2); // 10.0.0.3
+        d.update(Action::ToggleGaps).unwrap();
+        assert_eq!(shown(&d), ["10.0.0.2", "10.0.0.3"]);
+        assert_eq!(d.selected_ip().as_deref(), Some("10.0.0.3"));
+        d.update(Action::ToggleGaps).unwrap();
+        assert_eq!(shown(&d).len(), 6);
+
+        // -- a gap filtered by IP; a failed scan drops the gaps
+        d.filter_input = Input::default().with_value("10.0.0.5".into());
+        assert_eq!(states(&d), [("10.0.0.5".into(), RowState::NoReply)]);
+        d.filter_input.reset();
+        d.apply_update(id, DiscoveryUpdate::Finished(Some("boom".into())));
+        assert_eq!(shown(&d).len(), 2);
     }
 }

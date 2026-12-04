@@ -25,6 +25,7 @@
       "<end>": "Bottom",
       "</>": "Filter", // Discovery: filter hosts; Packets: search
       "<o>": "Sort", // Discovery: cycle sort (ip, hostname, vendor, open ports)
+      "<x>": "Gaps", // Discovery: show/hide addresses that did not answer
       "<enter>": "Select", // Discovery: host details (ports, services)
       "<esc>": "Back", // close host details
       "<left>": "Left",
